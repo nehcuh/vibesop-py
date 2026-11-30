@@ -35,6 +35,11 @@ import time
 from pathlib import Path
 from typing import Any
 
+from vibesop.core.matching.similarity import cosine_similarity_vectors
+
+# Backward-compatible alias for tests that imported the old local helper.
+_cosine_similarity = cosine_similarity_vectors
+
 logger = logging.getLogger(__name__)
 
 MODEL_NAME = "paraphrase-multilingual-MiniLM-L12-v2"
@@ -97,7 +102,7 @@ class EmbeddingRecall:
             query_emb = self._encode(model, [query])[0]
             scored = sorted(
                 (
-                    (str(c["id"]), _cosine_similarity(query_emb, embeddings[str(c["id"])]))
+                    (str(c["id"]), cosine_similarity_vectors(query_emb, embeddings[str(c["id"])]))
                     for c in candidates
                     if str(c.get("id", "")) in embeddings
                 ),
@@ -116,9 +121,9 @@ class EmbeddingRecall:
         if self._model_failed:
             return None
         try:
-            from vibesop.core.embedding_loader import load_sentence_transformer
+            from vibesop.core.embedding_loader import get_cached_sentence_transformer
 
-            self._model = load_sentence_transformer(MODEL_NAME)
+            self._model = get_cached_sentence_transformer(MODEL_NAME)
         except Exception as e:
             logger.debug("sentence-transformers unavailable for triage recall: %s", e)
             self._model_failed = True
@@ -250,10 +255,3 @@ class EmbeddingRecall:
 
 def _content_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:_HASH_LENGTH]
-
-
-def _cosine_similarity(a: list[float], b: list[float]) -> float:
-    dot = sum(x * y for x, y in zip(a, b, strict=True))
-    norm_a = sum(x * x for x in a) ** 0.5
-    norm_b = sum(x * x for x in b) ** 0.5
-    return dot / (norm_a * norm_b + 1e-10)

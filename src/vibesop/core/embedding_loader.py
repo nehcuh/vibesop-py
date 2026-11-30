@@ -26,11 +26,48 @@ semantics (e.g. ``EmbeddingRecall._model_failed``) stay with the call sites.
 from __future__ import annotations
 
 import logging
+import threading
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["load_sentence_transformer"]
+__all__ = [
+    "clear_sentence_transformer_cache",
+    "get_cached_sentence_transformer",
+    "load_sentence_transformer",
+]
+
+_MODEL_CACHE: dict[tuple[str, int, int], Any] = {}
+_MODEL_CACHE_LOCK = threading.Lock()
+
+
+def clear_sentence_transformer_cache() -> None:
+    """Clear the process-level SentenceTransformer singleton cache."""
+    with _MODEL_CACHE_LOCK:
+        _MODEL_CACHE.clear()
+
+
+def get_cached_sentence_transformer(model_name: str) -> Any:
+    """Return a process-wide cached SentenceTransformer for *model_name*.
+
+    Delegates to :func:`load_sentence_transformer` on cache miss so offline-first
+    retry semantics, exception taxonomy, and test patches on
+    ``load_sentence_transformer`` or ``sentence_transformers.SentenceTransformer``
+    are preserved verbatim. Failures are never cached.
+    """
+    from sentence_transformers import (
+        SentenceTransformer,  # pyright: ignore[reportMissingImports]
+    )
+
+    cache_key = (model_name, id(SentenceTransformer), id(load_sentence_transformer))
+    with _MODEL_CACHE_LOCK:
+        cached = _MODEL_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
+    model = load_sentence_transformer(model_name)
+    with _MODEL_CACHE_LOCK:
+        return _MODEL_CACHE.setdefault(cache_key, model)
 
 
 def load_sentence_transformer(model_name: str) -> Any:

@@ -12,6 +12,7 @@ The goal is to have ONE canonical similarity calculator that serves all matchers
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
@@ -333,6 +334,18 @@ def cosine_similarity(
         return calc.calculate_single(vec1, vec2)
 
 
+def cosine_similarity_vectors(a: Sequence[float], b: Sequence[float]) -> float:
+    """Canonical pure-Python cosine similarity for dense float sequences.
+
+    Avoids numpy conversion overhead on hot routing/recall paths while keeping
+    identical zero-norm stability (``+ 1e-10``).
+    """
+    dot = sum(x * y for x, y in zip(a, b, strict=True))
+    norm_a = sum(x * x for x in a) ** 0.5
+    norm_b = sum(x * x for x in b) ** 0.5
+    return dot / (norm_a * norm_b + 1e-10)
+
+
 # Convenience exports
 __all__ = [
     "ISimilarityCalculator",
@@ -340,4 +353,5 @@ __all__ = [
     "SimilarityConfig",
     "SimilarityResult",
     "cosine_similarity",
+    "cosine_similarity_vectors",
 ]

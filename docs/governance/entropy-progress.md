@@ -33,8 +33,8 @@
 | Batch 5 | T5: 收敛 3 套显式技能解析器 | `bf138ba7` | ✅ 完成 | B7 | ✅ 移除 `intent_interceptor.py` 对 `extract_explicit_skill_token` 的委托被 `TestExplicitSkillParsingSingleSource` 拦住 | — |
 | Batch 6 | T6: 修复子智能体适配契约 (`LightweightRouter`/`PlanBuilder`) + `PARALLEL_KEYWORDS` | `786a1096` | ✅ 完成 | B8, B9, B10 | ✅ 在 `PARALLEL_KEYWORDS` 重新混入 `"之后"` 被 `TestSubAgentAndOrchestrationContractInvariants` 拦住 | — |
 | Review 2 | 独立子 Agent 审查（Batch 4–6 + Review 1 修复） | — | 🔄 进行中 | — | — | 审查中 |
-| Batch 7 | T7: 修复 `UnifiedRouter` 配置/上下文传播 + `Orchestrator` LLM 接线 | pending | ✅ 完成 | B11–B14 | ✅ 去掉 `routing_config.setter` 对 `_triage_service` 的传播被 `TestRouterConfigAndLLMWiringInvariants` 拦住 | — |
-| Batch 8 | T8: 统一 Embedding 单例与 `cosine_similarity` | — | ⏳ pending | — | — | — |
+| Batch 7 | T7: 修复 `UnifiedRouter` 配置/上下文传播 + `Orchestrator` LLM 接线 | `4f3e30e7` | ✅ 完成 | B11–B14 | ✅ 去掉 `routing_config.setter` 对 `_triage_service` 的传播被 `TestRouterConfigAndLLMWiringInvariants` 拦住 | — |
+| Batch 8 | T8: 统一 Embedding 单例与 `cosine_similarity` | pending | ✅ 完成 | —（消除 6 处重复加载与 2 处重复余弦） | ✅ 在 `_layers.py` 重新定义 `def _cosine_similarity` 被全仓 AST 守卫拦住 | — |
 | Batch 9 | T9: 修复 `CandidateManager` 沙箱 `PermissionError` 与外部技能安全审计绕过 | — | ⏳ pending | — | — | — |
 | Review 3 | 独立子 Agent 审查（Batch 7–9） | — | ⏳ pending | — | — | — |
 | Batch 10 | T10: 修复 `TFIDFMatcher` 小池守卫 & `LevenshteinMatcher` 中文分词 | — | ⏳ pending | — | — | — |

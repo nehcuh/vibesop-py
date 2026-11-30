@@ -16,6 +16,7 @@ import time
 from typing import Any
 
 from vibesop.core.matching import RoutingContext
+from vibesop.core.matching.similarity import cosine_similarity_vectors
 from vibesop.core.models import LayerDetail, RoutingLayer, SkillRoute
 from vibesop.core.routing._protocols import RoutingCore
 from vibesop.core.routing.explicit_layer import check_explicit_override
@@ -361,13 +362,6 @@ def _build_profile_token_index(index: dict[str, Any]) -> dict[str, set[str]]:
     return tokens_by_id
 
 
-def _cosine_similarity(a: list[float], b: list[float]) -> float:
-    dot = sum(x * y for x, y in zip(a, b, strict=True))
-    norm_a = sum(x * x for x in a) ** 0.5
-    norm_b = sum(x * x for x in b) ** 0.5
-    return dot / (norm_a * norm_b + 1e-10)
-
-
 def _cfg_float(config: Any, name: str) -> float:
     """Read a float RoutingConfig knob, tolerating MagicMock configs in tests.
 
@@ -416,9 +410,9 @@ def _try_embedding_fallback(
     model = getattr(router, "_index_embedding_model", None)
     if model is None:
         try:
-            from vibesop.core.embedding_loader import load_sentence_transformer
+            from vibesop.core.embedding_loader import get_cached_sentence_transformer
 
-            model = load_sentence_transformer("paraphrase-multilingual-MiniLM-L12-v2")
+            model = get_cached_sentence_transformer("paraphrase-multilingual-MiniLM-L12-v2")
             router._index_embedding_model = model
         except Exception:
             return None, LayerDetail(
@@ -453,7 +447,7 @@ def _try_embedding_fallback(
     for skill_id, profile in profiles_with_emb.items():
         if skill_id not in candidate_ns:
             continue
-        sim = _cosine_similarity(query_emb, profile.embedding)
+        sim = cosine_similarity_vectors(query_emb, profile.embedding)
         if (
             candidate_ns.get(skill_id) in _TRUSTED_INDEX_NAMESPACES
             and sim > best_trusted_similarity

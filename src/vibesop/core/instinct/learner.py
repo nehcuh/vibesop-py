@@ -1004,9 +1004,9 @@ class InstinctLearner:
         if self._embedding_model is not None:
             return True
         try:
-            from vibesop.core.embedding_loader import load_sentence_transformer
+            from vibesop.core.embedding_loader import get_cached_sentence_transformer
 
-            self._embedding_model = load_sentence_transformer(self._embedding_model_name)
+            self._embedding_model = get_cached_sentence_transformer(self._embedding_model_name)
             return True
         except (ImportError, OSError, RuntimeError):
             return False

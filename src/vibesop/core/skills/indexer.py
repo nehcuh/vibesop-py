@@ -471,10 +471,10 @@ class SkillIndexer:
         # The helper import itself cannot fail (stdlib-only module); a
         # missing sentence-transformers package raises ImportError inside
         # the helper and lands in the except below (gate40).
-        from vibesop.core.embedding_loader import load_sentence_transformer
+        from vibesop.core.embedding_loader import get_cached_sentence_transformer
 
         try:
-            model = load_sentence_transformer("paraphrase-multilingual-MiniLM-L12-v2")
+            model = get_cached_sentence_transformer("paraphrase-multilingual-MiniLM-L12-v2")
         except ImportError as e:
             # Optional ``semantic`` extra — expected on a default install.
             # WARNING here dumps through logging lastResort during quickstart.

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+from typing import Any
 
 SRC_ROOT = Path(__file__).resolve().parents[2] / "src" / "vibesop"
 
@@ -334,3 +335,61 @@ class TestRouterConfigAndLLMWiringInvariants:
         out = svc._apply_quality_boost([m])
         assert out == [m]
         assert svc._evaluator is None
+
+
+class TestEmbeddingSingletonAndCosineSingleSource:
+    """Batch 8 (T8): cosine similarity must have a single canonical implementation
+    in core/matching/similarity.py, and all SentenceTransformer sites must share
+    the process-level cached singleton loader."""
+
+    def test_no_duplicate_cosine_similarity_definitions_outside_similarity_module(self) -> None:
+        canonical = (SRC_ROOT / "core" / "matching" / "similarity.py").resolve()
+        offenders: list[str] = []
+        for py_file in sorted(SRC_ROOT.rglob("*.py")):
+            if py_file.resolve() == canonical:
+                continue
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.FunctionDef) and "cosine_similarity" in node.name:
+                    offenders.append(f"{py_file.relative_to(SRC_ROOT)}:{node.lineno}:{node.name}")
+        assert not offenders, f"Duplicate cosine_similarity definitions found: {offenders}"
+
+    def test_all_sentence_transformer_call_sites_use_cached_singleton(self) -> None:
+        sites = (
+            "core/routing/_layers.py",
+            "core/routing/triage_recall.py",
+            "core/matching/strategies.py",
+            "core/skills/indexer.py",
+            "core/instinct/learner.py",
+            "core/observability/promote_verifier.py",
+        )
+        for rel in sites:
+            imports = _imported_from(SRC_ROOT / rel)
+            assert (
+                "vibesop.core.embedding_loader",
+                "get_cached_sentence_transformer",
+            ) in imports, f"{rel} must use get_cached_sentence_transformer"
+
+    def test_get_cached_sentence_transformer_returns_process_singleton(
+        self, monkeypatch: Any
+    ) -> None:
+        import sys
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        from vibesop.core.embedding_loader import (
+            clear_sentence_transformer_cache,
+            get_cached_sentence_transformer,
+        )
+
+        sentinel = object()
+        st_mock = MagicMock(return_value=sentinel)
+        monkeypatch.setitem(
+            sys.modules, "sentence_transformers", SimpleNamespace(SentenceTransformer=st_mock)
+        )
+        clear_sentence_transformer_cache()
+        m1 = get_cached_sentence_transformer("test-model")
+        m2 = get_cached_sentence_transformer("test-model")
+        assert m1 is sentinel
+        assert m2 is sentinel
+        assert st_mock.call_count == 1

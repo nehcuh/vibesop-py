@@ -645,9 +645,9 @@ class EmbeddingMatcher:
             return
 
         try:
-            from vibesop.core.embedding_loader import load_sentence_transformer
+            from vibesop.core.embedding_loader import get_cached_sentence_transformer
 
-            self._model = load_sentence_transformer(self._model_name)
+            self._model = get_cached_sentence_transformer(self._model_name)
         except ImportError:
             raise ImportError(
                 "sentence-transformers is required for EmbeddingMatcher. "
