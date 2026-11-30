@@ -10,6 +10,20 @@ Used by: TaskDecomposer, MultiIntentDetector, IntentInterceptor
 
 import re
 
+from vibesop.core.routing.explicit_layer import EXPLICIT_SKILL_PATTERNS
+
+__all__ = [
+    "DEPENDENCY_INDICATORS",
+    "EXPLICIT_SKILL_PATTERNS",
+    "INTENT_DOMAINS",
+    "INTENT_DOMAIN_KEYWORDS",
+    "MULTI_INTENT_CONJUNCTIONS",
+    "MULTI_INTENT_REGEX",
+    "MULTI_INTENT_REGEX_PATTERNS",
+    "PARALLEL_KEYWORDS",
+    "SEQUENTIAL_KEYWORDS",
+]
+
 # ── Intent domain → keyword mapping ─────────────────────────────────────────
 
 INTENT_DOMAIN_KEYWORDS: dict[str, list[str]] = {
@@ -376,14 +390,7 @@ MULTI_INTENT_REGEX_PATTERNS: tuple[str, ...] = (
     r"(?:第一步|第二步|第三步|先|再|最后)",
 )
 
-# ── Explicit skill selection patterns ───────────────────────────────────────
-
-EXPLICIT_SKILL_PATTERNS: tuple[str, ...] = (
-    r"^/(\w+)",  # /review, /debug, etc.
-    r"use\s+(?:skill\s+)?([\w/-]+)",
-    r"调用\s*(?:技能\s+)?([\w/-]+)",
-    r"(?:用|使用)\s*([\w/-]+)\s*(?:技能|skill)?",
-)
+# ── Explicit skill selection patterns re-exported from core.routing.explicit_layer ──
 
 # ── Intent domain categories (for MultiIntentDetector) ──────────────────────
 

@@ -172,3 +172,24 @@ class TestRecommenderAndMultiIntentInvariants:
             duration_ms=1.0,
         )
         assert detector.should_decompose("debug one issue", result) is False
+
+
+class TestExplicitSkillParsingSingleSource:
+    """Batch 5 (T5): explicit skill parsing must live in core/routing/explicit_layer.py."""
+
+    def test_intent_interceptor_delegates_to_explicit_layer(self) -> None:
+        imports = _imported_from(SRC_ROOT / "agent" / "runtime" / "intent_interceptor.py")
+        assert ("vibesop.core.routing.explicit_layer", "extract_explicit_skill_token") in imports
+
+    def test_patterns_reexports_explicit_patterns_from_explicit_layer(self) -> None:
+        imports = _imported_from(SRC_ROOT / "core" / "orchestration" / "patterns.py")
+        assert ("vibesop.core.routing.explicit_layer", "EXPLICIT_SKILL_PATTERNS") in imports
+
+    def test_hyphenated_and_namespaced_slash_tokens_not_truncated(self) -> None:
+        from vibesop.agent.runtime.intent_interceptor import IntentInterceptor
+
+        interceptor = IntentInterceptor()
+        assert interceptor._extract_explicit_skill("/code-review check") == "code-review"
+        assert (
+            interceptor._extract_explicit_skill("/builtin/session-end now") == "builtin/session-end"
+        )

@@ -115,3 +115,30 @@ class TestCheckExplicitOverride:
         skill_id, cleaned = check_explicit_override("/vibe-help", candidates)
         assert skill_id == "acme/vibe-help"
         assert cleaned == ""
+
+    def test_at_prefix_resolves_short_and_full_id(self) -> None:
+        candidates = [{"id": "builtin/code-review"}, {"id": "builtin/systematic-debugging"}]
+        skill_id, cleaned = check_explicit_override("@code-review check this PR", candidates)
+        assert skill_id == "builtin/code-review"
+        assert cleaned == "check this PR"
+
+    def test_chinese_verb_resolves_short_and_full_id(self) -> None:
+        candidates = [{"id": "builtin/systematic-debugging"}, {"id": "builtin/code-review"}]
+        skill_id, _ = check_explicit_override("调用 systematic-debugging 排查报错", candidates)
+        assert skill_id == "builtin/systematic-debugging"
+        skill_id2, _ = check_explicit_override("请使用 code-review 检查变更", candidates)
+        assert skill_id2 == "builtin/code-review"
+
+    def test_negated_chinese_verb_does_not_override(self) -> None:
+        candidates = [{"id": "builtin/code-review"}]
+        skill_id, _ = check_explicit_override("不要使用 code-review 检查这个文件", candidates)
+        assert skill_id is None
+
+    def test_bang_and_english_verb_resolve_namespace_suffix(self) -> None:
+        candidates = [{"id": "builtin/systematic-debugging"}]
+        assert check_explicit_override("!systematic-debugging fix", candidates)[0] == (
+            "builtin/systematic-debugging"
+        )
+        assert check_explicit_override("use systematic-debugging here", candidates)[0] == (
+            "builtin/systematic-debugging"
+        )

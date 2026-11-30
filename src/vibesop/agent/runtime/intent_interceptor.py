@@ -23,6 +23,7 @@ from vibesop.core.orchestration.patterns import (
     MULTI_INTENT_REGEX_PATTERNS,
 )
 from vibesop.core.orchestration.semantic_intent_analyzer import SemanticIntentAnalyzer
+from vibesop.core.routing.explicit_layer import extract_explicit_skill_token
 
 
 class InterceptionMode(StrEnum):
@@ -366,20 +367,8 @@ class IntentInterceptor:
         return any(re.search(pattern, query_lower, re.IGNORECASE) for pattern in self.META_PATTERNS)
 
     def _extract_explicit_skill(self, query: str) -> str | None:
-        """Extract explicitly mentioned skill ID from query."""
-        for pattern in self.EXPLICIT_SKILL_PATTERNS:
-            match = re.search(pattern, query, re.IGNORECASE)
-            if match:
-                # Return the captured group (skill identifier)
-                skill = match.group(1).lower().strip()
-                # Reject false positives like "高可用 的微服务架构" — the "用"
-                # in "高可用" matches the "用 X" pattern but captures Chinese
-                # text that cannot be a real skill ID. Real skill IDs are
-                # ASCII (slashes, dashes, underscores, alphanumerics).
-                if not skill.isascii():
-                    continue
-                return skill
-        return None
+        """Extract explicitly mentioned ASCII skill token via canonical explicit_layer."""
+        return extract_explicit_skill_token(query)
 
     def _has_multi_intent_markers(self, query: str) -> bool:
         """Check if query contains multi-intent conjunctions."""
