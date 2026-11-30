@@ -54,8 +54,8 @@ VibeSOP provides engineering tools for AI-assisted development and hosts empiric
 │  ┌─────────────┐  ┌─────────────┐  ┌─────────────────────────┐  │
 │  │ CLI Layer   │  │ UnifiedRouter│  │ Skill Management       │  │
 │  │             │  │             │  │                         │  │
-│  │ vibe route  │──│ 10-Layer    │──│ Discovery → Security    │  │
-│  │ vibe execute│  │ Pipeline    │  │ Audit → Metadata        │  │
+│  │ vibe route  │──│ 4-Stage     │──│ Discovery → Security    │  │
+│  │ vibe doctor │  │ Cascade     │  │ Audit → Metadata        │  │
 │  │ vibe install│  │             │  │                         │  │
 │  └─────────────┘  └─────────────┘  └─────────────────────────┘  │
 └─────────────────────────────────────────────────────────────────┘

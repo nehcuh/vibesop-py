@@ -1,7 +1,7 @@
 # ADR 006: 架构熵治理、跨进程路由缓存收敛与子智能体适配契约
 
 **Date**: 2026-11-30
-**Status**: approved (in execution on `refactor/arch-entropy-governance`)
+**Status**: implemented (on `refactor/arch-entropy-governance`)
 **Version**: 8.8.0
 
 ## Context
@@ -13,13 +13,12 @@
 
 ## Decisions
 
-### D1. 统一 Query 归一化与三层跨进程 `TriageCache`（T1）
-- 在 `vibesop.core.routing.query_norm` 建立唯一标准 query 归一化函数 `normalize_query_text()`（NFKC、剥离 `<user_query>` 包裹、去敏感信息、小写、标点折叠、空白归并），供 `TriageCache`、近似缓存索引、以及缓存键复用。
-- `TriageCache` 升级为 `SCHEMA_VERSION = 4`（自动驱逐旧版本条目，零人工迁移）：
-  - **精确键解耦多轮前缀**：在独立无指代查询与带上下文查询之间区分键策略；对归一化后的纯查询做精确匹配。
-  - **受控部分候选变更复用**：当全局 `candidates_hash` 变化但 `selected_candidate_hash` 未变且选中技能仍在当前候选池中时，可在严格守卫下避免无关技能编辑导致的整表雪崩（或通过明确 `allow_partial_candidate_reuse` 策略控制，负缓存仍要求精确 `candidates_hash` 以免新装技能被旧负缓存遮蔽）。
-  - **安全词法近似缓存层（L2 Semantic/Lexical Similarity Cache）**：持久化存储已脱敏的词法 token 集合（无原始 query 明文，保留隐私不变量），在精确未命中时计算高阈值（默认 `>= 0.85`）Jaccard 相似度且严格校验候选池一致与守卫信号，显著提升改写/轻微变体查询的跨进程缓存命中率，同时避免误命中。
-  - **可观测统计**：引入 `TriageCacheStats`（exact_hits / similar_hits / negative_hits / stale_hits / misses / hit_rate），同时让 `RoutingConfig.use_cache` 真正控制缓存开关。
+### D1. 统一 Query 归一化与两层跨进程 `TriageCache`（T1）
+- 复用并收敛到两处标准归一化：`vibesop.core.observability.task_id.normalize_query`（路由缓存与任务标识）与 `vibesop.core.observability.miss_counter.normalize_miss_query`（未命中统计聚合）。
+- `TriageCache` 升级为 `SCHEMA_VERSION = 5`（自动驱逐旧版本条目，零人工迁移）：
+  - **L1 归一化精确缓存 + 多轮独立句命中恢复**：在 `TriageCache.key_for()` 中先剥离 XML 包裹并脱敏，再做规范归一化；对仅因短长度被加 `Conversation:` 前缀且无指代/延续词（`>=3` 词法 token）的独立句，未命中时回查独立查询缓存（同时严格隔离多轮上下文查询不进入 L2 近似层）。
+  - **L2 隐私保护近似缓存层**：使用每项目 `0o600` 本地盐（`.vibe/triage_cache.salt`）对词法 token 做 HMAC-SHA256 摘要（无原始 query 或明文 token 落盘），在 L1 未命中且非否定查询下计算 Jaccard 相似度（`>= 0.80`，且强制匹配 `candidates_hash` 与否定极性门控），按相似度与时间新鲜度择优返回。
+  - **可观测统计与开关**：引入 `TriageCacheStats`（exact_hits / similar_hits / negative_hits / stale_hits / misses / hit_rate），同时让 `RoutingConfig.use_cache=False` 真正跳过缓存读写。
 
 ### D2. 删除热路径死缓存并修复 Matcher 内部缓存（T2）
 - 从 `RouterFactory.build_infrastructure()` 和 `UnifiedRouter` 移除死代码 `CacheManager` 构造（不再每次启动都空建 `.vibe/cache/`）。
@@ -50,8 +49,9 @@
 - **B7（显式点名修复）**：`/code-review`、`调用 systematic-debugging`、`use code-review`、`@code-review` 均可正确命中对应技能。
 - **B8/B10（编排与子智能体修复）**：`"先做 A 之后做 B"` 正确识别为 `SEQUENTIAL`；`LightweightRouter.route()` 面向子智能体默认单任务精准适配，不再误报 `"Execution plan blocked"`。
 - **B11/B12/B13/B14（配置与上下文生效）**：`vibe route --min-confidence`、`enable_quality_boost=False`、`llm_factory` 注入到 `Orchestrator`、matcher 命中后的会话 `context` 均开始真实生效。
-- **B15（沙箱稳定性与安全）**：受限沙箱不再因 `~/.claude/skills` 不可读而崩溃；外部技能不再绕过安全审计。
-- **B19（CLI JSON 纯净度）**：`vibe route ... --json --minimal` 的 `stdout` 不再混入普通提示文本，可直接 `json.loads()`。
+- **B15/B21（沙箱稳定性、安全与循环导入）**：受限沙箱不再因 `~/.claude/skills` 不可读而崩溃；外部技能（含符号链接/祖先目录/关闭外部发现但开启审计场景）无法绕过安全审计；`orchestration_mixin.py` 延迟导入消除 CLI/编排循环依赖。
+- **B16/B17/B18（小池匹配、角色一致与跨进程熔断）**：小技能池（2–7 个）TF-IDF 恢复正常匹配，中文与 `snake_case`/多语种分词统一；`documenter` 角色统一映射 `api-doc` 且 LLM JSON 提取支持字符串内嵌 `}` 与围栏注释；`TriageCircuitBreaker` 跨 CLI/Hook 进程持久化并具备单探针 `HALF_OPEN` 租约防雪崩。
+- **B19/B20（CLI JSON 纯净度与异常规范）**：`vibe route ... --json --minimal` 的 `stdout` 为严格合法 JSON 且不再在 `get_llm_for_understanding()` 打印噪音；`core/exceptions.py` 改用 `VibePermissionError` 不再遮蔽内置 `PermissionError` 并补全 `__all__`。
 
 ## Compatibility & Removal Schedule（对外契约兼容与清理时间表）
 

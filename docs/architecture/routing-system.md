@@ -4,7 +4,8 @@
 > **Last Updated**: 2026-09-02
 >
 > 对外「技能路由是什么、实验说明了什么」见 **[技能路由对外叙事](../skill-routing-explained.md)**。  
-> 本文只保留实现：级联、置信度、代码入口。不要用本文当产品宣传稿。
+> 本文只保留实现：级联、置信度、代码入口。不要用本文当产品宣传稿。  
+> 各子模块唯一标准实现与机器守卫见 **[权威实现表](canonical-implementations.md)**。
 
 ## Overview
 
@@ -58,12 +59,13 @@ the minimum confidence threshold), **Fallback LLM** (last-resort raw LLM).
 
 ### Layer 0: Explicit Override
 
-**Implementation**: `check_explicit_override()` in `explicit_layer.py`
+**Implementation**: `extract_explicit_skill_token()` & `check_explicit_override()` in `core/routing/explicit_layer.py`
 
-**Patterns Detected**:
+**Patterns Detected** (all gated by `intent_clauses` to ignore negated/quoted mentions):
 - `/review` → `gstack/review`
-- `use tdd` → `superpowers/tdd`
-- `调用 debug` → `systematic-debugging`
+- `@code-review` → `builtin/code-review`
+- `!systematic-debugging` → `systematic-debugging` (supports unique namespace suffix resolution; multi-pack ambiguity fails closed)
+- `use tdd` / `调用 debug` / `使用 code-review` → matched candidate skill
 
 **Returns**: confidence=1.0 (user's explicit choice)
 
@@ -82,18 +84,19 @@ scenarios:
       - skill: "gstack/investigate"
 ```
 
-**Returns**: confidence=0.8
+**Returns**: confidence=0.9 (honors `primary_source` namespace pin)
 
 ### Layer 2: AI Triage
 
-**Implementation**: `_ai_triage()` method
+**Implementation**: `TriageService.try_ai_triage()` in `core/routing/triage_service.py`
 
 **Flow**:
-1. Check if enabled (`enable_ai_triage` config)
-2. Build prompt with top 20 candidates
-3. Call LLM (Haiku or GPT)
-4. Validate response is a valid skill_id
-5. Return with confidence=0.95
+1. Check if enabled (`enable_ai_triage` config and `VIBE_AI_TRIAGE_ENABLED` env)
+2. Consult persistent cross-process `TriageCache` (`.vibe/triage_cache.json`, schema v5: L1 canonical normalized exact hit + L2 HMAC-salted token-Jaccard similarity hit with negation-polarity gate & multi-turn standalone recovery; respects `RoutingConfig.use_cache`)
+3. Check persistent cross-process `TriageCircuitBreaker` (`.vibe/triage_breaker.json`, wall-clock cooldown + single-probe `HALF_OPEN` lease) and monthly budget
+4. Build prompt with prefiltered candidates (`bm25_recall` + `EmbeddingRecall` via RRF)
+5. Call LLM, validate `skill_id`, persist positive/negative cache entry
+6. Return with default confidence=0.88 (calibrated, overridable via structured JSON)
 
 **When to Enable**:
 - High-stakes routing decisions

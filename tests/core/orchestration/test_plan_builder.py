@@ -252,7 +252,7 @@ class TestPlanBuilder:
         assert plan.steps[0].can_parallel is True
         assert plan.steps[1].can_parallel is False
 
-    @pytest.mark.parametrize("keyword", PARALLEL_KEYWORDS)
+    @pytest.mark.parametrize("keyword", sorted(PARALLEL_KEYWORDS))
     def test_parallel_keywords_detection(self, keyword: str) -> None:
         router = FakeRouter(
             {

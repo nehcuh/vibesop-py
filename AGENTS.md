@@ -99,6 +99,14 @@ Each platform's agent reads its respective project files:
 - **Grok Build**: `AGENTS.md`, `Claude.md`, `.grok/rules/`, `~/.grok/rules/`
 - **Kimi Code**: `AGENTS.md`, `.kimi-code/`
 
+## Canonical Implementations & Architecture Guardrails
+
+Before implementing or refactoring routing, caching, matching, skill discovery, orchestration, or persistence code, read the authoritative **"What to use for what"** table in:
+
+- `docs/architecture/canonical-implementations.md`
+
+Every rule in that table is machine-enforced by `tests/architecture/test_architecture_invariants.py`. Always reuse the canonical implementation instead of adding a parallel copy, and run `uv run pytest tests/architecture/test_architecture_invariants.py` before committing.
+
 ## Loading Order
 
 1. **Always Loaded** (`rules/`): behaviors, routing, memory

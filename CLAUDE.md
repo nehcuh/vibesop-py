@@ -34,6 +34,10 @@ for AI coding agents (Claude Code, Grok Build, Kimi Code, Pi, OpenCode, Cursor, 
 2. **Routing Engine** — semantic matching (`src/vibesop/core/`), hook-based interception (`src/vibesop/hooks/`)
 3. **Platform Adapters** — generates agent-specific config (`src/vibesop/adapters/`): CLAUDE.md, AGENTS.md, JSON hooks, shell scripts
 
+### Authoritative Canonical Implementations
+
+Before writing new helpers or modifying routing, caching, matching, skill loading, orchestration, or error handling, consult **`docs/architecture/canonical-implementations.md`** ("做什么用哪个" 权威实现表). All single-source invariants are machine-enforced by `tests/architecture/test_architecture_invariants.py`.
+
 ### Key Directories
 
 | Directory | Purpose |
@@ -93,6 +97,7 @@ Coverage gate: ≥ 73% (branch coverage).
 - **Never use `pip`** — always `uv`
 - **Verify before claiming completion** — run tests, check output
 - **Atomic changes** — small, reversible, single-purpose commits
+- **Canonical implementations**: Check `docs/architecture/canonical-implementations.md` and run `uv run pytest tests/architecture/test_architecture_invariants.py`
 - **Roadmap**: See `docs/ROADMAP.md` for planned features
 - **ADRs**: Architecture decisions in `docs/adr/`
 
