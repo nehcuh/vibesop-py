@@ -11,8 +11,9 @@ import json
 import logging
 from typing import Any
 
-from vibesop.core.models import ClassifierResult, WorkflowPattern
+from vibesop.core.models import ClassifierResult, IntentAnalysis, WorkflowPattern
 from vibesop.core.orchestration.semantic_intent_analyzer import SemanticIntentAnalyzer
+from vibesop.utils.json_extract import extract_first_json_object
 
 logger = logging.getLogger(__name__)
 
@@ -149,19 +150,38 @@ class ClassifierAgent:
         # result.pattern → WorkflowPattern.FAN_OUT, etc.
     """
 
-    def __init__(self, llm_client: Any | None = None) -> None:
+    def __init__(
+        self,
+        llm_client: Any | None = None,
+        semantic_analyzer: SemanticIntentAnalyzer | None = None,
+    ) -> None:
         self._llm = llm_client
+        self._semantic_analyzer = semantic_analyzer or SemanticIntentAnalyzer(llm_client=llm_client)
+
+    def _get_intent_analysis(
+        self,
+        query: str,
+        intent_analysis: IntentAnalysis | None = None,
+    ) -> IntentAnalysis:
+        """Return precomputed IntentAnalysis or analyze using the cached analyzer."""
+        if intent_analysis is not None:
+            return intent_analysis
+        return self._semantic_analyzer.analyze(query)
 
     def classify(
         self,
         query: str,
         sub_tasks: list[Any] | None = None,
+        *,
+        intent_analysis: IntentAnalysis | None = None,
     ) -> ClassifierResult:
         """Classify query and select workflow pattern.
 
         Args:
             query: Original user query
             sub_tasks: Decomposed sub-tasks (optional, improves accuracy)
+            intent_analysis: Optional precomputed IntentAnalysis (avoids duplicate
+                LLM/heuristic analysis when already computed upstream)
 
         Returns:
             ClassifierResult with selected pattern, confidence, and reasoning
@@ -172,7 +192,7 @@ class ClassifierAgent:
             return review_result
 
         # Phase 1: Fast-path rule classification
-        rule_result = self._rule_classify(query, sub_tasks)
+        rule_result = self._rule_classify(query, sub_tasks, intent_analysis=intent_analysis)
         if rule_result.confidence >= 0.85:
             logger.debug(
                 "Classifier fast-path: %s (confidence=%.2f)",
@@ -251,6 +271,8 @@ class ClassifierAgent:
         self,
         query: str,
         sub_tasks: list[Any] | None = None,
+        *,
+        intent_analysis: IntentAnalysis | None = None,
     ) -> ClassifierResult:
         """Fast keyword-based classification."""
         query_lower = query.lower()
@@ -260,7 +282,7 @@ class ClassifierAgent:
         squad_keywords = _PATTERN_KEYWORDS.get(WorkflowPattern.AGENT_SQUAD, set())
         matches = [kw for kw in squad_keywords if kw in query_lower]
         if matches:
-            analysis = SemanticIntentAnalyzer(llm_client=self._llm).analyze(query)
+            analysis = self._get_intent_analysis(query, intent_analysis)
             pattern = self._squad_pattern_from_protocol(analysis.collaboration_protocol)
             return ClassifierResult(
                 pattern=pattern,
@@ -301,7 +323,7 @@ class ClassifierAgent:
 
         # Override to PROMPT_CHAIN when complexity_level is multi_agent
         if complexity_level == "multi_agent":
-            analysis = SemanticIntentAnalyzer(llm_client=self._llm).analyze(query)
+            analysis = self._get_intent_analysis(query, intent_analysis)
             pattern = self._squad_pattern_from_protocol(analysis.collaboration_protocol)
             return ClassifierResult(
                 pattern=pattern,
@@ -419,28 +441,9 @@ class ClassifierAgent:
 
     def _parse_llm_response(self, content: str, query: str) -> ClassifierResult:
         """Parse LLM classification response."""
-        import json
-        import re
-
-        # Extract JSON
-        code_match = re.search(r"```(?:json)?\s*(\{.*?})\s*```", content, re.DOTALL)
-        if code_match:
-            json_str = code_match.group(1)
-        else:
-            start = content.find("{")
-            if start == -1:
-                return self._fallback_result(query)
-            depth = 0
-            for i, ch in enumerate(content[start:], start):
-                if ch == "{":
-                    depth += 1
-                elif ch == "}":
-                    depth -= 1
-                    if depth == 0:
-                        json_str = content[start : i + 1]
-                        break
-            else:
-                return self._fallback_result(query)
+        json_str = extract_first_json_object(content)
+        if not json_str:
+            return self._fallback_result(query)
 
         try:
             data = json.loads(json_str)

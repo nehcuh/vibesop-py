@@ -614,3 +614,90 @@ class TestMatcherIdfAndTokenizerInvariants:
         assert "http2" in idx_tokens
         assert "k8s_v2" in idx_tokens
         assert "升级" in idx_tokens and "架构" in idx_tokens
+
+
+class TestOrchestrationSingleSourceInvariants:
+    """Batch 11 (T11): ROLE_DEFAULT_SKILLS must live solely in skill_composer.py,
+    LLM JSON extraction must use vibesop.utils.json_extract.extract_first_json_object,
+    and ClassifierAgent must reuse SemanticIntentAnalyzer / accept precomputed IntentAnalysis."""
+
+    def test_role_default_skills_single_source_and_documenter_aligned(self) -> None:
+        from vibesop.core.orchestration.semantic_intent_analyzer import SemanticIntentAnalyzer
+        from vibesop.core.orchestration.skill_composer import ROLE_DEFAULT_SKILLS
+
+        sia_path = SRC_ROOT / "core" / "orchestration" / "semantic_intent_analyzer.py"
+        tree = ast.parse(sia_path.read_text(encoding="utf-8"), filename=str(sia_path))
+        role_hint_defs = [
+            node.lineno
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.Assign, ast.AnnAssign))
+            and any(
+                isinstance(t, ast.Name) and t.id == "_ROLE_SKILL_HINTS"
+                for t in (node.targets if isinstance(node, ast.Assign) else [node.target])
+            )
+        ]
+        assert not role_hint_defs, (
+            f"semantic_intent_analyzer.py must not redefine _ROLE_SKILL_HINTS (lines {role_hint_defs})"
+        )
+
+        analyzer = SemanticIntentAnalyzer()
+        assert (
+            analyzer._skills_for_roles(["documenter"])["documenter"]
+            == (ROLE_DEFAULT_SKILLS["documenter"])
+        )
+        assert "api-doc" in ROLE_DEFAULT_SKILLS["documenter"]
+
+    def test_orchestration_uses_canonical_extract_first_json_object(self) -> None:
+        from vibesop.core.orchestration.classifier import ClassifierAgent
+        from vibesop.core.orchestration.semantic_intent_analyzer import SemanticIntentAnalyzer
+
+        for rel in (
+            "core/orchestration/semantic_intent_analyzer.py",
+            "core/orchestration/classifier.py",
+        ):
+            imports = _imported_from(SRC_ROOT / rel)
+            assert ("vibesop.utils.json_extract", "extract_first_json_object") in imports, (
+                f"{rel} must import extract_first_json_object from vibesop.utils.json_extract"
+            )
+
+        # String-embedded closing braces must not truncate JSON extraction (fixed by canonical helper)
+        payload = (
+            'Here is the result: {"complexity": "simple", "reasoning": "fix } brace bug", '
+            '"facets": ["test"], "suggested_roles": ["tester"], "squad_needed": false, '
+            '"collaboration_protocol": "sequential", "per_agent_skills": {}, "handoff_points": []}'
+        )
+        parsed = SemanticIntentAnalyzer()._parse_response(payload)
+        assert parsed.reasoning == "fix } brace bug"
+
+        cls_payload = (
+            'Output: {"pattern": "fan_out", "confidence": 0.9, '
+            '"reasoning": "handles } safely", "task_type": "review"}'
+        )
+        cls_res = ClassifierAgent()._parse_llm_response(cls_payload, "review")
+        assert cls_res.reasoning == "handles } safely"
+
+    def test_classifier_reuses_precomputed_intent_analysis(self) -> None:
+        from unittest.mock import MagicMock
+
+        from vibesop.core.models import IntentAnalysis, WorkflowPattern
+        from vibesop.core.orchestration.classifier import ClassifierAgent
+
+        mock_analyzer = MagicMock()
+        classifier = ClassifierAgent(semantic_analyzer=mock_analyzer)
+        precomputed = IntentAnalysis(
+            complexity="multi_agent",
+            facets=["security_audit"],
+            suggested_roles=["architect", "red_team"],
+            squad_needed=True,
+            collaboration_protocol="red_team",
+            per_agent_skills={"red_team": ["security_audit"]},
+            handoff_points=[],
+            confidence=0.92,
+            reasoning="precomputed",
+        )
+        res = classifier.classify(
+            "run multi-agent security review",
+            intent_analysis=precomputed,
+        )
+        assert res.pattern == WorkflowPattern.RED_TEAM
+        mock_analyzer.analyze.assert_not_called()

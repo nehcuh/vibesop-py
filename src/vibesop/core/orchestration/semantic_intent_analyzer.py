@@ -21,6 +21,8 @@ from vibesop.core.orchestration.patterns import (
     INTENT_DOMAIN_KEYWORDS,
     MULTI_INTENT_REGEX,
 )
+from vibesop.core.orchestration.skill_composer import infer_skills_for_role
+from vibesop.utils.json_extract import extract_first_json_object
 
 if TYPE_CHECKING:
     from vibesop.llm.base import LLMProvider
@@ -56,19 +58,6 @@ _FACET_ROLE_MAP: dict[str, str] = {
     "configuration": "operator",
     "project_setup": "operator",
     "security_audit": "red_team",
-}
-
-# Role → typical skill IDs used for heuristic fallback.
-_ROLE_SKILL_HINTS: dict[str, list[str]] = {
-    "architect": ["system-design", "architect", "design-review"],
-    "implementer": ["implement_feature", "refactor", "code-generation"],
-    "reviewer": ["code_review", "review", "pr-review"],
-    "tester": ["test", "systematic-debugging", "coverage"],
-    "red_team": ["security_audit", "vulnerability-scan", "penetration-test"],
-    "debater": ["brainstorm", "compare-approaches", "decision-matrix"],
-    "documenter": ["document", "readme", "api-docs"],
-    "operator": ["deploy", "ci_cd", "release"],
-    "orchestrator": ["orchestrate", "plan", "session-end"],
 }
 
 
@@ -246,28 +235,9 @@ class SemanticIntentAnalyzer:
 
     def _parse_response(self, content: str) -> IntentAnalysis:
         """Parse and validate the LLM JSON response."""
-        import re
-
-        # Extract JSON from markdown code fence if present.
-        code_match = re.search(r"```(?:json)?\s*(\{.*?})\s*```", content, re.DOTALL)
-        if code_match:
-            json_str = code_match.group(1)
-        else:
-            start = content.find("{")
-            if start == -1:
-                raise json.JSONDecodeError("No JSON object found", content, 0)
-            depth = 0
-            json_str = ""
-            for i, ch in enumerate(content[start:], start):
-                if ch == "{":
-                    depth += 1
-                elif ch == "}":
-                    depth -= 1
-                    if depth == 0:
-                        json_str = content[start : i + 1]
-                        break
-            if not json_str:
-                raise json.JSONDecodeError("Unbalanced JSON object", content, start)
+        json_str = extract_first_json_object(content)
+        if not json_str:
+            raise json.JSONDecodeError("No balanced JSON object found", content, 0)
 
         data = json.loads(json_str)
 
@@ -457,8 +427,8 @@ class SemanticIntentAnalyzer:
         return "sequential"
 
     def _skills_for_roles(self, roles: list[str]) -> dict[str, list[str]]:
-        """Return heuristic skill hints for the given roles."""
-        return {role: _ROLE_SKILL_HINTS.get(role, []) for role in roles}
+        """Return canonical default skill hints for the given roles."""
+        return {role: infer_skills_for_role(role) for role in roles}
 
     def _get_cached(self, query: str) -> IntentAnalysis | None:
         """Return a cached analysis if present."""
