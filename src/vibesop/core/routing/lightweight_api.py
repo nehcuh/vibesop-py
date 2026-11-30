@@ -51,9 +51,16 @@ class LightweightRouter:
         self,
         project_root: str | Path = ".",
         plan_annotator: Any = None,
+        *,
+        allow_ai_triage: bool = False,
+        orchestrate: bool | None = None,
     ) -> None:
         self._project_root = Path(project_root).resolve()
         self._plan_annotator = plan_annotator
+        self._allow_ai_triage = allow_ai_triage
+        # Sub-agent default: single-task skill adaptation unless the caller
+        # explicitly requests orchestration or injects a plan_annotator.
+        self._orchestrate = orchestrate if orchestrate is not None else (plan_annotator is not None)
         self._router: Any = None
 
     def set_plan_annotator(self, annotator: Any) -> None:
@@ -61,6 +68,13 @@ class LightweightRouter:
         self._plan_annotator = annotator
         if self._router is not None:
             self._router.plan_annotator = annotator
+
+    def cache_stats(self) -> dict[str, Any] | None:
+        """Return persistent triage cache stats from the underlying router, if initialized."""
+        if self._router is None:
+            return None
+        triage = getattr(self._router, "triage_service", None)
+        return getattr(triage, "cache_stats", None)
 
     def _get_router(self) -> Any:
         """Lazily initialize the UnifiedRouter."""
@@ -83,10 +97,15 @@ class LightweightRouter:
         query: str,
         context: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Route a single query.
+        """Route a single sub-agent task query to the best matching skill.
+
+        By default (when no ``plan_annotator`` is provided and
+        ``orchestrate=False``), runs single-task skill adaptation via
+        ``router.route(..., record_telemetry=False)`` so sub-agent prompts are
+        never falsely demoted to a blocked multi-step plan.
 
         Args:
-            query: Natural language query.
+            query: Natural language task query.
             context: Optional context (phase, step, conversation_id).
 
         Returns:
@@ -99,14 +118,17 @@ class LightweightRouter:
         try:
             from vibesop.core.matching import RoutingContext
 
-            ctx = RoutingContext(skip_ai_triage=True)
+            ctx = RoutingContext(skip_ai_triage=not self._allow_ai_triage)
             if context:
                 if "conversation_id" in context:
                     ctx.conversation_id = context["conversation_id"]
                 if "phase" in context:
                     ctx.strategy_hint = f"phase:{context['phase']}"
 
-            result = router.orchestrate(query, context=ctx)
+            if self._orchestrate:
+                result = router.orchestrate(query, context=ctx)
+            else:
+                result = router.route(query, context=ctx, record_telemetry=False)
             return self._format_result(result)
         except Exception as e:
             logger.debug("LightweightRouter.route failed: %s", e)
@@ -130,8 +152,10 @@ class LightweightRouter:
 
     @staticmethod
     def _format_result(result: Any) -> dict[str, Any]:
-        """Format orchestration result into a minimal dict."""
-        if result.mode.value == "orchestrated" and result.execution_plan:
+        """Format routing or orchestration result into a minimal dict."""
+        mode_obj = getattr(result, "mode", None)
+        mode_val = mode_obj.value if mode_obj is not None and hasattr(mode_obj, "value") else ""
+        if mode_val == "orchestrated" and getattr(result, "execution_plan", None):
             plan = result.execution_plan
             if "execution_ready" not in plan.metadata:
                 # Never-annotated plan (no plan_annotator injected): demote

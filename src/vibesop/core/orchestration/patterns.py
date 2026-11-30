@@ -412,15 +412,12 @@ INTENT_DOMAINS: list[tuple[str, list[str]]] = [
 # ── PlanBuilder execution mode keywords ─────────────────────────────────────
 
 PARALLEL_KEYWORDS: set[str] = {
-    "after",
-    "and then",
     "both",
     "concurrent",
     "parallel",
     "simultaneously",
     "同时",
     "一起",
-    "之后",
 }
 
 SEQUENTIAL_KEYWORDS: set[str] = {

@@ -193,3 +193,47 @@ class TestExplicitSkillParsingSingleSource:
         assert (
             interceptor._extract_explicit_skill("/builtin/session-end now") == "builtin/session-end"
         )
+
+
+class TestSubAgentAndOrchestrationContractInvariants:
+    """Batch 6 (T6): PARALLEL_KEYWORDS must stay disjoint from SEQUENTIAL_KEYWORDS,
+    management skill filtering must use is_management_skill_id, and LightweightRouter
+    must default to single-task adaptation when no plan_annotator is injected."""
+
+    def test_parallel_and_sequential_keywords_are_disjoint(self) -> None:
+        from vibesop.core.orchestration.patterns import PARALLEL_KEYWORDS, SEQUENTIAL_KEYWORDS
+
+        overlap = PARALLEL_KEYWORDS & SEQUENTIAL_KEYWORDS
+        assert not overlap, f"Sequential keywords leaked into PARALLEL_KEYWORDS: {overlap}"
+
+    def test_plan_builder_uses_canonical_is_management_skill_id(self) -> None:
+        pb_path = SRC_ROOT / "core" / "orchestration" / "plan_builder.py"
+        imports = _imported_from(pb_path)
+        assert ("vibesop.core.matching.strategies", "is_management_skill_id") in imports
+        assert "_MANAGEMENT_SKILL_IDS" not in pb_path.read_text(encoding="utf-8")
+
+    def test_lightweight_router_defaults_to_single_task_route_without_annotator(self) -> None:
+        from unittest.mock import MagicMock
+
+        from vibesop.core.models import RoutingLayer, RoutingResult, SkillRoute
+        from vibesop.core.routing.lightweight_api import LightweightRouter
+
+        lw = LightweightRouter()
+        mock_router = MagicMock()
+        mock_router.route.return_value = RoutingResult(
+            primary=SkillRoute(
+                skill_id="builtin/systematic-debugging",
+                confidence=0.9,
+                layer=RoutingLayer.KEYWORD,
+                source="builtin",
+            ),
+            query="先分析日志再排查死锁",
+            duration_ms=1.0,
+        )
+        lw._router = mock_router
+
+        out = lw.route("先分析日志再排查死锁")
+        assert out["mode"] == "single"
+        assert out["skill_id"] == "builtin/systematic-debugging"
+        mock_router.route.assert_called_once()
+        mock_router.orchestrate.assert_not_called()

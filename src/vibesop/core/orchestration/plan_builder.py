@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from vibesop.core.matching import RoutingContext
+from vibesop.core.matching.strategies import is_management_skill_id
 from vibesop.core.models import (
     AgentSquad,
     ExecutionMode,
@@ -33,25 +34,6 @@ if TYPE_CHECKING:
     from vibesop.core.routing.unified import UnifiedRouter
 
 logger = logging.getLogger(__name__)
-
-# Built-in management tools that should never be assigned to sub-tasks.
-# These are VibeSOP's own CLI/slash-command tools, not domain skills.
-_MANAGEMENT_SKILL_IDS: frozenset[str] = frozenset(
-    {
-        "builtin/slash-orchestrate",
-        "builtin/slash-route",
-        "builtin/slash-help",
-        "builtin/slash-list",
-        "builtin/slash-install",
-        "builtin/slash-evaluate",
-        "slash-orchestrate",
-        "slash-route",
-        "slash-help",
-        "slash-list",
-        "slash-install",
-        "slash-evaluate",
-    }
-)
 
 # Standard capability tags and their task_type mapping
 # When a sub-task has task_type X, prefer skills with capability X
@@ -337,7 +319,7 @@ class PlanBuilder:
             if (
                 pre_assigned
                 and pre_assigned not in ("null", "fallback-llm")
-                and pre_assigned not in _MANAGEMENT_SKILL_IDS
+                and not is_management_skill_id(str(pre_assigned))
                 and pre_assigned not in disabled_ids
             ):
                 skill_id = pre_assigned
@@ -389,17 +371,20 @@ class PlanBuilder:
                 # Never assign VibeSOP management tools (slash-*) to sub-tasks.
                 # These are CLI meta-tools, not domain skills. Try the best
                 # alternative instead; if none, skip the step.
-                if skill_id in _MANAGEMENT_SKILL_IDS:
-                    if alternatives:
-                        alt = alternatives[0]
+                if is_management_skill_id(skill_id):
+                    non_mgmt_alt = next(
+                        (a for a in alternatives if not is_management_skill_id(a.skill_id)),
+                        None,
+                    )
+                    if non_mgmt_alt is not None:
                         logger.info(
                             "Sub-task %d: management skill '%s' → alternative '%s'",
                             i,
                             skill_id,
-                            alt.skill_id,
+                            non_mgmt_alt.skill_id,
                         )
-                        skill_id = alt.skill_id
-                        confidence = alt.confidence
+                        skill_id = non_mgmt_alt.skill_id
+                        confidence = non_mgmt_alt.confidence
                     else:
                         logger.warning(
                             "Sub-task %d: management skill '%s' matched but no "
