@@ -83,6 +83,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from vibesop.core.matching.similarity import cosine_similarity_vectors
+from vibesop.core.matching.tokenizers import candidate_search_text
 from vibesop.core.observability.skill_promote import (
     ClusterCandidate,
     _has_agent_prompt_prefix,
@@ -92,7 +93,6 @@ from vibesop.core.observability.skill_promote import (
 from vibesop.core.routing.triage_recall import (
     DEFAULT_MIN_SIMILARITY,
     MODEL_NAME,
-    EmbeddingRecall,
 )
 from vibesop.core.routing.triage_service import query_matches_triggers
 
@@ -676,7 +676,7 @@ def _embedding_recall_line(
         "scenarios": [],
     }
     try:
-        profile_text = EmbeddingRecall._candidate_text(candidate_dict)
+        profile_text = candidate_search_text(candidate_dict)
         vectors = _encode(model, [profile_text, *denominator])
         profile_vec, query_vecs = vectors[0], vectors[1:]
         results = []

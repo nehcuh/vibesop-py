@@ -9,9 +9,10 @@ The goal is to have ONE canonical tokenizer that serves all matchers.
 
 import re
 import warnings
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Protocol
+from typing import Any, Protocol
 
 
 class TokenizerMode(StrEnum):
@@ -269,12 +270,35 @@ def tokenize_cjk_bigrams(text: str, *, min_latin_len: int = 2) -> list[str]:
     return tokens
 
 
+def candidate_search_text(candidate: Mapping[str, Any]) -> str:
+    """Canonical search-text projection for semantic recall and embedding matching.
+
+    Projects ``id``, ``name`` (when distinct from ``id``), ``description``,
+    ``intent``, ``triggers``, ``keywords``, and ``scenarios`` into a single
+    whitespace-separated string. Shared by ``EmbeddingRecall``, ``bm25_recall``,
+    ``EmbeddingMatcher``, and ``promote_verifier``.
+    """
+    cid = str(candidate.get("id", "") or "")
+    name = str(candidate.get("name", "") or "")
+    parts: list[str] = [cid]
+    if name and name != cid:
+        parts.append(name)
+    parts.append(str(candidate.get("description", "") or ""))
+    parts.append(str(candidate.get("intent", "") or ""))
+    for key in ("triggers", "keywords", "scenarios"):
+        values = candidate.get(key) or []
+        if isinstance(values, (list, tuple)):
+            parts.extend(str(v) for v in values if v)
+    return " ".join(p for p in parts if p)
+
+
 # Convenience exports
 __all__ = [
     "DEFAULT_STOP_WORDS",
     "CachedTokenizer",
     "TokenizerConfig",
     "TokenizerMode",
+    "candidate_search_text",
     "tokenize",
     "tokenize_cjk_bigrams",
 ]

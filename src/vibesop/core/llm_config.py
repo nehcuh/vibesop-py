@@ -493,18 +493,12 @@ class LLMConfigResolver:
     def get_llm_for_understanding(self) -> LLMConfig | None:
         agent_config = AgentEnvironmentDetector.get_agent_llm_config()
         if agent_config:
-            self.logger.print(
-                f"[dim]  Using Agent's LLM for understanding: {agent_config.model}[/dim]"
-            )
+            logger.debug("Using Agent's LLM for understanding: %s", agent_config.model)
             return agent_config
 
         # 2. VibeSOP 配置 (用户显式声明优先于环境变量)
         vibesop_config = VibeSOPConfigManager.get_llm_config()
         if vibesop_config:
-            # v7.3.4: changed from logger.print() to logger.debug() — the print
-            # polluted JSON output of `vibe route --json` and other commands
-            # that auto-resolve LLM provider via AgentRuntime (which now calls
-            # this resolver on every hook invocation, post-Round 3 P0 fix).
             logger.debug(
                 "Using VibeSOP config for understanding: %s/%s",
                 vibesop_config.provider,
@@ -515,11 +509,11 @@ class LLMConfigResolver:
         # 3. 环境变量
         env_config = EnvVarLLMDetector.get_llm_config()
         if env_config:
-            self.logger.print(f"[dim]  Using env LLM for understanding: {env_config.model}[/dim]")
+            logger.debug("Using env LLM for understanding: %s", env_config.model)
             return env_config
 
         # 4. 默认(使用 Haiku - 快速且便宜)
-        self.logger.print("[dim]  Using default LLM (deepseek-v4-flash) for understanding[/dim]")
+        logger.debug("Using default LLM (deepseek-v4-flash) for understanding")
         return LLMConfig(
             provider="deepseek",
             model="deepseek-v4-flash",

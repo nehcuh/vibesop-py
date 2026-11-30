@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any
 
 from vibesop.core.matching.similarity import cosine_similarity_vectors
+from vibesop.core.matching.tokenizers import candidate_search_text
 
 # Backward-compatible alias for tests that imported the old local helper.
 _cosine_similarity = cosine_similarity_vectors
@@ -207,16 +208,7 @@ class EmbeddingRecall:
 
     @staticmethod
     def _candidate_text(candidate: dict[str, Any]) -> str:
-        parts = [
-            str(candidate.get("id", "")),
-            str(candidate.get("description", "")),
-            str(candidate.get("intent", "")),
-        ]
-        for key in ("triggers", "keywords", "scenarios"):
-            values = candidate.get(key) or []
-            if isinstance(values, (list, tuple)):
-                parts.extend(str(v) for v in values)
-        return " ".join(p for p in parts if p)
+        return candidate_search_text(candidate)
 
     @staticmethod
     def _encode(model: Any, texts: list[str]) -> list[list[float]]:

@@ -27,7 +27,12 @@ from vibesop.core.matching.idf import (
 )
 from vibesop.core.matching.similarity import SimilarityCalculator
 from vibesop.core.matching.tfidf import TFIDFCalculator
-from vibesop.core.matching.tokenizers import TokenizerConfig, tokenize, tokenize_cjk_bigrams
+from vibesop.core.matching.tokenizers import (
+    TokenizerConfig,
+    candidate_search_text,
+    tokenize,
+    tokenize_cjk_bigrams,
+)
 
 if TYPE_CHECKING:
     from vibesop.core.types import (
@@ -718,12 +723,7 @@ class EmbeddingMatcher:
         return results[0].confidence if results else 0.0
 
     def _candidate_to_text(self, candidate: SkillCandidateDict) -> str:
-        fields = [
-            str(candidate.get("name", "")),
-            str(candidate.get("description", "")),
-            str(candidate.get("intent", "")),
-        ]
-        return " ".join(str(f) for f in fields if f)
+        return candidate_search_text(candidate)
 
     def warm_up(self, candidates: list[SkillCandidateDict]) -> None:
         if np is None:

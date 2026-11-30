@@ -800,3 +800,98 @@ class TestCircuitBreakerPersistenceInvariants:
             f"circuit_breaker.py must only write via atomic_writer, "
             f"found raw writes at lines {non_atomic_writes}"
         )
+
+
+class TestCandidateSearchTextAndCliJsonInvariants:
+    """Batch 13 (T13): semantic recall & embedding matching must share canonical
+    candidate_search_text(), and get_llm_for_understanding() / vibe route --json
+    must never pollute machine-readable JSON output with console prints."""
+
+    def test_semantic_recall_and_embedding_matcher_share_candidate_search_text(self) -> None:
+        from vibesop.core.matching.strategies import EmbeddingMatcher
+        from vibesop.core.matching.tokenizers import candidate_search_text
+        from vibesop.core.routing.triage_recall import EmbeddingRecall
+
+        for rel in (
+            "core/routing/triage_recall.py",
+            "core/routing/lexical_recall.py",
+            "core/matching/strategies.py",
+            "core/observability/promote_verifier.py",
+        ):
+            imports = _imported_from(SRC_ROOT / rel)
+            assert ("vibesop.core.matching.tokenizers", "candidate_search_text") in imports, (
+                f"{rel} must import canonical candidate_search_text"
+            )
+
+        sample = {
+            "id": "builtin/sql-debug",
+            "name": "SQL Deadlock Debugger",
+            "description": "Diagnose database lock waits",
+            "intent": "Resolve PostgreSQL deadlocks",
+            "triggers": ["deadlock", "lock timeout"],
+            "keywords": ["postgres", "mutex"],
+            "scenarios": ["db-incident"],
+        }
+        expected = candidate_search_text(sample)
+        assert EmbeddingRecall._candidate_text(sample) == expected
+        assert EmbeddingMatcher()._candidate_to_text(sample) == expected
+        for field in (
+            "builtin/sql-debug",
+            "SQL Deadlock Debugger",
+            "deadlock",
+            "postgres",
+            "db-incident",
+        ):
+            assert field in expected
+
+    def test_get_llm_for_understanding_does_not_console_print(self) -> None:
+        cfg_path = SRC_ROOT / "core" / "llm_config.py"
+        tree = ast.parse(cfg_path.read_text(encoding="utf-8"), filename=str(cfg_path))
+        fn = next(
+            (
+                n
+                for n in ast.walk(tree)
+                if isinstance(n, ast.FunctionDef) and n.name == "get_llm_for_understanding"
+            ),
+            None,
+        )
+        assert fn is not None
+        print_calls = [
+            n.lineno
+            for n in ast.walk(fn)
+            if isinstance(n, ast.Call)
+            and (
+                (isinstance(n.func, ast.Attribute) and n.func.attr == "print")
+                or (isinstance(n.func, ast.Name) and n.func.id == "print")
+            )
+        ]
+        assert not print_calls, (
+            f"get_llm_for_understanding() must use logger.debug(), "
+            f"found console/print calls at lines {print_calls}"
+        )
+
+    def test_cli_route_json_minimal_outputs_pure_parseable_json(self) -> None:
+        import json
+        import subprocess
+        import sys
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "vibesop.cli.main",
+                "route",
+                "帮我排查数据库死锁问题",
+                "--json",
+                "--minimal",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"CLI exited {proc.returncode}: {proc.stderr}"
+        parsed = json.loads(proc.stdout)
+        assert isinstance(parsed, dict)
+        assert "skill_id" in parsed
+        assert "Using Agent's LLM" not in proc.stdout
+        assert "Using Agent's LLM" not in proc.stderr

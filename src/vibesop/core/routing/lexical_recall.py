@@ -7,8 +7,7 @@ import re
 from collections import Counter
 from typing import Any
 
-from vibesop.core.matching.tokenizers import DEFAULT_STOP_WORDS
-from vibesop.core.routing.triage_recall import EmbeddingRecall
+from vibesop.core.matching.tokenizers import DEFAULT_STOP_WORDS, candidate_search_text
 
 _ATOMS = re.compile(r"[a-z0-9_]+(?:[-./:][a-z0-9_]+)*|[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+")
 
@@ -41,10 +40,7 @@ def bm25_recall(query: str, candidates: list[dict[str, Any]], top_n: int) -> lis
     """
     if not candidates or top_n <= 0:
         return []
-    docs = [
-        Counter(lexical_tokens(EmbeddingRecall._candidate_text(c) + " " + str(c.get("name", ""))))
-        for c in candidates
-    ]
+    docs = [Counter(lexical_tokens(candidate_search_text(c))) for c in candidates]
     lengths = [sum(doc.values()) for doc in docs]
     average = sum(lengths) / len(docs)
     if not average:
