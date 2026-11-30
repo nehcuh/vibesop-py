@@ -32,10 +32,10 @@
 | Batch 4 | T4: 修复 `integrations/skill_recommender.py` 与 `MultiIntentDetector` 污染 | `59bad986` | ✅ 完成 | B6 | ✅ 取消 `MultiIntentDetector` 推荐过滤被 `TestRecommenderAndMultiIntentInvariants` 拦住 | — |
 | Batch 5 | T5: 收敛 3 套显式技能解析器 | `bf138ba7` | ✅ 完成 | B7 | ✅ 移除 `intent_interceptor.py` 对 `extract_explicit_skill_token` 的委托被 `TestExplicitSkillParsingSingleSource` 拦住 | — |
 | Batch 6 | T6: 修复子智能体适配契约 (`LightweightRouter`/`PlanBuilder`) + `PARALLEL_KEYWORDS` | `786a1096` | ✅ 完成 | B8, B9, B10 | ✅ 在 `PARALLEL_KEYWORDS` 重新混入 `"之后"` 被 `TestSubAgentAndOrchestrationContractInvariants` 拦住 | — |
-| Review 2 | 独立子 Agent 审查（Batch 4–6 + Review 1 修复） | pending | ✅ 已闭环 | 3×P1 + 5×P2 | ✅ 全部吸收修复（严格技能 token 正则、裸动词防劫持与多包消歧 fail-closed、`@skill` 短查询、`PlanBuilder` 备选过滤、`set_plan_annotator` 动态编排、原子 0o600 salt、`KeywordMatcher` 全字段指纹） | REQUEST_CHANGES → 已全部修复 |
+| Review 2 | 独立子 Agent 审查（Batch 4–6 + Review 1 修复） | `0a063fa1` | ✅ 已闭环 | 3×P1 + 5×P2 | ✅ 全部吸收修复（严格技能 token 正则、裸动词防劫持与多包消歧 fail-closed、`@skill` 短查询、`PlanBuilder` 备选过滤、`set_plan_annotator` 动态编排、原子 0o600 salt、`KeywordMatcher` 全字段指纹） | REQUEST_CHANGES → 已全部修复 |
 | Batch 7 | T7: 修复 `UnifiedRouter` 配置/上下文传播 + `Orchestrator` LLM 接线 | `4f3e30e7` | ✅ 完成 | B11–B14 | ✅ 去掉 `routing_config.setter` 对 `_triage_service` 的传播被 `TestRouterConfigAndLLMWiringInvariants` 拦住 | — |
-| Batch 8 | T8: 统一 Embedding 单例与 `cosine_similarity` | pending | ✅ 完成 | —（消除 6 处重复加载与 2 处重复余弦） | ✅ 在 `_layers.py` 重新定义 `def _cosine_similarity` 被全仓 AST 守卫拦住 | — |
-| Batch 9 | T9: 修复 `CandidateManager` 沙箱 `PermissionError` 与外部技能安全审计绕过 | — | ⏳ pending | — | — | — |
+| Batch 8 | T8: 统一 Embedding 单例与 `cosine_similarity` | `0ebcfba1` | ✅ 完成 | —（消除 6 处重复加载与 2 处重复余弦） | ✅ 在 `_layers.py` 重新定义 `def _cosine_similarity` 被全仓 AST 守卫拦住 | — |
+| Batch 9 | T9: 修复 `CandidateManager` 沙箱 `PermissionError`、原子写盘、`~/.vibe/skills` 失效、外部安全审计绕过与循环导入 | pending | ✅ 完成 | B15, B21 | ✅ 在 `_save_to_disk_cache` 恢复裸 `.write_text()` 被 `TestCandidateDiscoveryAndSafetyInvariants` 拦住 | — |
 | Review 3 | 独立子 Agent 审查（Batch 7–9） | — | ⏳ pending | — | — | — |
 | Batch 10 | T10: 修复 `TFIDFMatcher` 小池守卫 & `LevenshteinMatcher` 中文分词 | — | ⏳ pending | — | — | — |
 | Batch 11 | T11: 统一 `ROLE_DEFAULT_SKILLS` & `extract_first_json_object` & `ClassifierAgent` | — | ⏳ pending | — | — | — |

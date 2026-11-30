@@ -95,7 +95,11 @@ class ExternalSkillLoader:
 
         if self._auditor is not None:
             for path in self.external_paths:
-                if path.exists():
+                try:
+                    exists = path.exists()
+                except OSError:
+                    continue
+                if exists:
                     self._auditor.add_allowed_path(path)
 
         self._cache: dict[str, ExternalSkillMetadata] = {}
@@ -115,7 +119,11 @@ class ExternalSkillLoader:
                 project_root=self._project_root,
             )
             for path in self.external_paths:
-                if path.exists():
+                try:
+                    exists = path.exists()
+                except OSError:
+                    continue
+                if exists:
                     self._auditor.add_allowed_path(path)
         except ImportError:
             pass
@@ -133,12 +141,21 @@ class ExternalSkillLoader:
 
         # Discover from each external path
         for search_path in self.external_paths:
-            if not search_path.exists():
+            try:
+                if not search_path.exists():
+                    continue
+                skill_files = list(search_path.rglob("SKILL.md"))
+            except OSError:
+                logger.debug("Skipping unreadable external skill path: %s", search_path)
                 continue
 
             # Search for skill directories (containing SKILL.md) recursively
-            for skill_file in search_path.rglob("SKILL.md"):
-                if skill_file.is_symlink():
+            for skill_file in skill_files:
+                try:
+                    is_link = skill_file.is_symlink()
+                except OSError:
+                    continue
+                if is_link:
                     logger.warning("Skipping symlinked skill file: %s", skill_file)
                     continue
 
@@ -187,7 +204,12 @@ class ExternalSkillLoader:
         pack_path: Path,
     ) -> dict[str, ExternalSkillMetadata]:
         pack_path = Path(pack_path)
-        if not pack_path.exists():
+        try:
+            if not pack_path.exists():
+                return {}
+            skill_files = list(pack_path.rglob("SKILL.md"))
+        except OSError:
+            logger.debug("Skipping unreadable pack path: %s", pack_path)
             return {}
 
         skills = {}
@@ -196,8 +218,12 @@ class ExternalSkillLoader:
         # Check if pack is trusted
         is_trusted = pack_name in self.TRUSTED_PACKS
 
-        for skill_file in pack_path.rglob("SKILL.md"):
-            if skill_file.is_symlink():
+        for skill_file in skill_files:
+            try:
+                is_link = skill_file.is_symlink()
+            except OSError:
+                continue
+            if is_link:
                 logger.warning("Skipping symlinked skill file: %s", skill_file)
                 continue
 

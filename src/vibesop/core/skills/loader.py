@@ -76,6 +76,25 @@ def is_non_skill_yaml_path(file_path: Path) -> bool:
     return any(part.lower() in NON_SKILL_YAML_PARENT_DIRS for part in file_path.parent.parts)
 
 
+def _safe_rglob(root: Path, pattern: str) -> list[Path]:
+    """Return matching paths under *root*, swallowing sandbox/permission OSErrors."""
+    try:
+        if not root.exists():
+            return []
+        return list(root.rglob(pattern))
+    except OSError:
+        logger.debug("Skipping unreadable skill search path %s (%s)", root, pattern)
+        return []
+
+
+def _normalize_path_key(path: Path) -> Path:
+    """Resolve *path* when accessible, falling back to the unresolved Path."""
+    try:
+        return path.resolve()
+    except OSError:
+        return path
+
+
 def discovery_input_files(search_paths: Sequence[str | Path]) -> list[Path]:
     """Markdown and skill-YAML files ``discover_all`` would consider.
 
@@ -88,24 +107,10 @@ def discovery_input_files(search_paths: Sequence[str | Path]) -> list[Path]:
     seen: set[str] = set()
     for search_path in search_paths:
         root = Path(search_path)
-        try:
-            exists = root.exists()
-        except OSError:
-            continue
-        if not exists:
-            continue
-        try:
-            md_files = root.rglob("*.md")
-        except OSError:
-            md_files = []
-        for md_file in md_files:
+        for md_file in _safe_rglob(root, "*.md"):
             _append_discovery_file(found, seen, md_file)
         for pattern in ("*.yaml", "*.yml"):
-            try:
-                yaml_files = root.rglob(pattern)
-            except OSError:
-                continue
-            for yaml_file in yaml_files:
+            for yaml_file in _safe_rglob(root, pattern):
                 if is_non_skill_yaml_path(yaml_file):
                     continue
                 _append_discovery_file(found, seen, yaml_file)
@@ -215,12 +220,35 @@ class SkillLoader:
         return self._project_hash
 
     def discovery_search_paths(self) -> list[Path]:
-        """Search roots ``discover_all`` walks, including default extra roots."""
-        return list(self._search_paths)
+        """Search roots ``discover_all`` walks, including enabled external roots."""
+        paths = list(self._search_paths)
+        if self._enable_external and self._external_loader is not None:
+            seen = {_normalize_path_key(p) for p in paths}
+            for ext_path in self._external_loader.external_paths:
+                key = _normalize_path_key(ext_path)
+                if key not in seen:
+                    seen.add(key)
+                    paths.append(ext_path)
+        return paths
 
     def discovery_skill_files(self) -> list[Path]:
         """Files ``discover_all`` would consider under the live search roots."""
-        return discovery_input_files(self._search_paths)
+        return discovery_input_files(self.discovery_search_paths())
+
+    def _external_managed_roots(self) -> list[Path]:
+        """Normalized external roots that must go through ExternalSkillLoader audit."""
+        if not (self._enable_external and self._external_loader is not None):
+            return []
+        return [_normalize_path_key(p) for p in self._external_loader.external_paths]
+
+    @staticmethod
+    def _is_under_external_roots(search_path: Path, external_roots: list[Path]) -> bool:
+        if not external_roots:
+            return False
+        normalized = _normalize_path_key(search_path)
+        return any(
+            normalized == ext_root or ext_root in normalized.parents for ext_root in external_roots
+        )
 
     def discover_all(self, force_reload: bool = False) -> dict[str, LoadedSkill]:
         """Discover all available skills."""
@@ -228,20 +256,22 @@ class SkillLoader:
             return self._skill_cache
 
         self._skill_cache = {}
+        external_roots = self._external_managed_roots()
 
-        # Load project-local skills
+        # Load project-local skills (external-managed roots are loaded exclusively
+        # through _load_external_skills below so security auditing cannot be bypassed).
         for search_path in self._search_paths:
-            if not search_path.exists():
+            if self._is_under_external_roots(search_path, external_roots):
                 continue
 
             # Search for markdown files
-            for md_file in search_path.rglob("*.md"):
+            for md_file in _safe_rglob(search_path, "*.md"):
                 self._load_markdown_skill(md_file)
 
             # Search for YAML files
-            for yaml_file in search_path.rglob("*.yaml"):
+            for yaml_file in _safe_rglob(search_path, "*.yaml"):
                 self._load_yaml_skill(yaml_file)
-            for yaml_file in search_path.rglob("*.yml"):
+            for yaml_file in _safe_rglob(search_path, "*.yml"):
                 self._load_yaml_skill(yaml_file)
 
         # Load external skills from packs (superpowers, gstack, etc.)

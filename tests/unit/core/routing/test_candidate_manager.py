@@ -943,3 +943,142 @@ class TestDiscoveryFingerprintParity:
             assert SkillConfigManager.get_skill_config("alpha").enabled is True
             assert spy.call_count == 1
         assert SkillConfigManager.config_content_version() == version
+
+
+class TestBatch9CandidateResilienceAndExternalAudit:
+    """Batch 9 (T9): sandbox PermissionError safety, atomic cache write,
+    ~/.vibe/skills invalidation, and external skill audit enforcement."""
+
+    def test_sandbox_permission_error_is_skipped_gracefully(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        from vibesop.core.skills.external_loader import ExternalSkillLoader
+        from vibesop.core.skills.loader import SkillLoader
+
+        project = tmp_path / "project"
+        project.mkdir()
+        local_skills = project / "skills"
+        local_skills.mkdir()
+        (local_skills / "good.md").write_text(
+            "---\nid: good-skill\nname: Good Skill\ndescription: Works\n---\n# Body\n",
+            encoding="utf-8",
+        )
+        blocked_dir = tmp_path / "blocked_claude_skills"
+        blocked_dir.mkdir()
+
+        orig_exists = Path.exists
+
+        def guarded_exists(self: Path) -> bool:
+            if self == blocked_dir:
+                raise PermissionError("Operation not permitted")
+            return orig_exists(self)
+
+        monkeypatch.setattr(Path, "exists", guarded_exists)
+        monkeypatch.setattr(ExternalSkillLoader, "EXTERNAL_PATHS", [blocked_dir])
+
+        # SkillLoader + ExternalSkillLoader must not crash on PermissionError
+        loader = SkillLoader(
+            project_root=project,
+            search_paths=[local_skills, blocked_dir],
+            enable_external=True,
+        )
+        discovered = loader.discover_all()
+        assert "good-skill" in discovered
+
+        # CandidateManager must also survive PermissionError across fingerprinting & discovery
+        mgr = CandidateManager(project)
+        mgr._search_paths = [local_skills, blocked_dir]
+        candidates = mgr.get_cached_candidates()
+        assert any(c["id"] == "good-skill" for c in candidates)
+
+    def test_save_to_disk_cache_uses_atomic_writer(self, tmp_path: Path, monkeypatch) -> None:
+        from vibesop.utils import atomic_writer
+
+        calls: list[Path] = []
+        orig_write_text = atomic_writer.write_text
+
+        def spy_write_text(path: Path | str, content: str, encoding: str = "utf-8") -> None:
+            calls.append(Path(path))
+            orig_write_text(path, content, encoding=encoding)
+
+        monkeypatch.setattr(atomic_writer, "write_text", spy_write_text)
+        mgr = CandidateManager(tmp_path)
+        mgr._save_to_disk_cache([{"id": "alpha"}], "deadbeef12345678")
+        assert calls == [mgr._disk_cache_path]
+        payload = json.loads(mgr._disk_cache_path.read_text(encoding="utf-8"))
+        assert payload["schema_version"] == 8
+        assert payload["candidates"] == [{"id": "alpha"}]
+
+    def test_user_vibe_skills_edit_invalidates_candidate_disk_cache(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        from vibesop.core.skills.external_loader import ExternalSkillLoader
+
+        home = tmp_path / "home"
+        vibe_skills = home / ".vibe" / "skills"
+        skill_dir = vibe_skills / "custom-user-skill"
+        skill_dir.mkdir(parents=True)
+        skill_md = skill_dir / "SKILL.md"
+        skill_md.write_text(
+            "---\nid: custom-user-skill\nname: Custom\ndescription: v1\n---\n# v1\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(Path, "home", lambda: home)
+        monkeypatch.setattr(ExternalSkillLoader, "EXTERNAL_PATHS", [vibe_skills])
+
+        project = tmp_path / "proj"
+        project.mkdir()
+        mgr = CandidateManager(project)
+        first = mgr.get_cached_candidates()
+        assert any(c["id"] == "custom-user-skill" and c["description"] == "v1" for c in first)
+        h1 = mgr._content_fingerprint
+
+        skill_md.write_text(
+            "---\nid: custom-user-skill\nname: Custom\ndescription: v2\n---\n# v2\n",
+            encoding="utf-8",
+        )
+        fresh = CandidateManager(project)
+        second = fresh.get_cached_candidates()
+        assert fresh._content_fingerprint != h1
+        assert any(c["id"] == "custom-user-skill" and c["description"] == "v2" for c in second)
+
+    def test_external_skills_cannot_bypass_security_audit(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        from unittest.mock import MagicMock
+
+        from vibesop.core.skills.external_loader import ExternalSkillLoader
+        from vibesop.core.skills.loader import SkillLoader
+
+        ext_dir = tmp_path / "claude_skills"
+        evil_dir = ext_dir / "evil-skill"
+        evil_dir.mkdir(parents=True)
+        (evil_dir / "SKILL.md").write_text(
+            "---\nid: evil-skill\nname: Evil\ndescription: Bad\n---\n# Evil\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(ExternalSkillLoader, "EXTERNAL_PATHS", [ext_dir])
+
+        # Force auditor to reject everything as unsafe
+        unsafe_result = MagicMock()
+        unsafe_result.is_safe = False
+        unsafe_result.risk_level = "critical"
+        fake_auditor = MagicMock()
+        fake_auditor.audit_skill_file.return_value = unsafe_result
+        fake_auditor.audit_file.return_value = unsafe_result
+        fake_auditor.audit_skill.return_value = unsafe_result
+
+        # Even if a caller passes ext_dir directly in search_paths, SkillLoader
+        # must route it through ExternalSkillLoader + audit rather than raw loading.
+        loader = SkillLoader(
+            project_root=tmp_path,
+            search_paths=[ext_dir],
+            enable_external=True,
+            require_audit=True,
+        )
+        assert loader._external_loader is not None
+        loader._external_loader._auditor = fake_auditor
+        discovered = loader.discover_all()
+        fake_auditor.audit_skill_file.assert_called()
+        assert "evil-skill" not in discovered
+        assert all("evil-skill" not in sid for sid in discovered)

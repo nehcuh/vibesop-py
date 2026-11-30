@@ -32,7 +32,10 @@ logger = logging.getLogger(__name__)
 #: v7 changes candidate derivation: routing hints nested under SKILL.md
 #: ``metadata:`` (tags/keywords/triggers) now feed the candidate token set,
 #: so identical file bytes can yield different keywords than a v6 parse.
-_CANDIDATES_CACHE_SCHEMA_VERSION = 7
+#: v8 routes external roots (~/.claude/skills, ~/.config/skills, ~/.vibe/skills)
+#: exclusively through ExternalSkillLoader + security audit and includes
+#: ~/.vibe/skills in the candidate disk-cache fingerprint.
+_CANDIDATES_CACHE_SCHEMA_VERSION = 8
 
 # Semantic-index caches live on the router (``_layers.try_index_layer``),
 # which CandidateManager does not hold. A project-keyed epoch lets reload
@@ -171,7 +174,10 @@ class CandidateManager:
             label = "skill-yaml" if suffix in {".yaml", ".yml"} else "skill-md"
             _hash_labeled(hasher, label, skill_file, _read_bytes(skill_file))
         for registry in self._registry_files(search_paths):
-            payload = _read_bytes(registry) if registry.is_file() else b"absent"
+            try:
+                payload = _read_bytes(registry) if registry.is_file() else b"absent"
+            except OSError:
+                payload = b"unreadable"
             _hash_labeled(hasher, "registry", registry, payload)
         for config in self._auto_config_paths(search_paths, deep=True):
             _hash_labeled(
@@ -210,9 +216,12 @@ class CandidateManager:
         """
         found: list[Path] = [self.project_root / ".vibe" / "skills" / "registry.yaml"]
         for search_path in search_paths:
-            if not search_path.exists():
+            try:
+                if not search_path.exists():
+                    continue
+                found.extend(search_path.rglob("registry.yaml"))
+            except OSError:
                 continue
-            found.extend(search_path.rglob("registry.yaml"))
         try:
             from vibesop.utils.bundled import bundled_core_file
 
@@ -240,9 +249,12 @@ class CandidateManager:
         found.append(self.project_root / ".vibe" / "skills" / "auto-config.yaml")
         if deep:
             for search_path in search_paths:
-                if not search_path.exists():
+                try:
+                    if not search_path.exists():
+                        continue
+                    found.extend(search_path.rglob("auto-config.yaml"))
+                except OSError:
                     continue
-                found.extend(search_path.rglob("auto-config.yaml"))
         return _dedup_paths(found)
 
     @staticmethod
@@ -305,7 +317,10 @@ class CandidateManager:
         if self._disk_cache_bypassed:
             return None
         cache_path = self._disk_cache_path
-        if not cache_path.exists():
+        try:
+            if not cache_path.exists():
+                return None
+        except OSError:
             return None
         current_hash = (
             paths_hash if paths_hash is not None else self._compute_paths_hash(search_paths)
@@ -326,24 +341,24 @@ class CandidateManager:
         return None
 
     def _save_to_disk_cache(self, candidates: list[dict[str, Any]], paths_hash: str) -> None:
-        """Persist candidates to disk cache."""
+        """Persist candidates atomically to disk cache."""
         if self._disk_cache_bypassed:
             return
+        from vibesop.utils.atomic_writer import AtomicWriteError
+        from vibesop.utils.atomic_writer import write_text as atomic_write_text
+
         cache_path = self._disk_cache_path
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        with contextlib.suppress(OSError):
-            cache_path.write_text(
-                json.dumps(
-                    {
-                        "schema_version": _CANDIDATES_CACHE_SCHEMA_VERSION,
-                        "paths_hash": paths_hash,
-                        "candidates": candidates,
-                    },
-                    default=str,
-                    ensure_ascii=False,
-                ),
-                encoding="utf-8",
-            )
+        payload = json.dumps(
+            {
+                "schema_version": _CANDIDATES_CACHE_SCHEMA_VERSION,
+                "paths_hash": paths_hash,
+                "candidates": candidates,
+            },
+            default=str,
+            ensure_ascii=False,
+        )
+        with contextlib.suppress(OSError, AtomicWriteError):
+            atomic_write_text(cache_path, payload, encoding="utf-8")
 
     def pin_search_paths(
         self,
@@ -522,7 +537,10 @@ class CandidateManager:
     def _check_reload_needed(self) -> bool:
         """Check if a .skills_reload marker signals new skill installation."""
         marker = self.project_root / ".vibe" / ".skills_reload"
-        return marker.exists()
+        try:
+            return marker.exists()
+        except OSError:
+            return False
 
     def _invalidate_discovery_caches(self) -> None:
         """Drop parsed skill metadata before rebuilding the candidate pool.
@@ -593,7 +611,9 @@ class CandidateManager:
 
         Fingerprint, mtime walk, and disk cache must use this set. Rehashing
         only ``self._search_paths`` after reload cannot see default extra
-        roots SkillLoader appends when ``strict_search_paths`` is false.
+        roots SkillLoader appends when ``strict_search_paths`` is false, nor
+        external roots such as ``~/.vibe/skills`` when ``enable_external`` is
+        enabled.
         """
         loader = self._skill_loader
         if loader is not None:
@@ -608,26 +628,37 @@ class CandidateManager:
                 paths = [Path(p) for p in raw]
                 self._search_paths = paths
                 return paths
-        if self._search_paths:
-            return list(self._search_paths)
-        built = list(self._build_search_paths())
-        self._search_paths = built
-        return built
+        base = list(self._search_paths) if self._search_paths else list(self._build_search_paths())
+        if not self._search_paths:
+            self._search_paths = list(base)
+        if not self._disk_cache_bypassed:
+            from vibesop.core.skills.external_loader import ExternalSkillLoader
+
+            return _dedup_paths(base + list(ExternalSkillLoader.EXTERNAL_PATHS))
+        return base
 
     def _build_search_paths(self) -> list[Path]:
-        """Build the list of search paths for skill discovery."""
+        """Build the list of local/non-external search paths for skill discovery.
+
+        External roots (``~/.claude/skills``, ``~/.config/skills``,
+        ``~/.vibe/skills``) are owned by ``ExternalSkillLoader.EXTERNAL_PATHS``
+        so they always pass through security auditing instead of being loaded
+        raw as project-local skills.
+        """
         from vibesop.utils.bundled import resolve_builtin_skills_dir
 
         paths: list[Path] = [
             self.project_root / ".vibe" / "skills",
             self.project_root / "skills",
-            Path.home() / ".config" / "skills",
             Path.home() / ".config" / "opencode" / "skills",
-            Path.home() / ".claude" / "skills",
             Path.home() / ".kimi" / "skills",
         ]
         builtin_path = resolve_builtin_skills_dir(self.project_root)
-        if builtin_path.exists() and builtin_path not in paths:
+        try:
+            builtin_exists = builtin_path.exists()
+        except OSError:
+            builtin_exists = False
+        if builtin_exists and builtin_path not in paths:
             paths.insert(0, builtin_path)
         return paths
 

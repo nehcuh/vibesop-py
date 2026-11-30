@@ -393,3 +393,62 @@ class TestEmbeddingSingletonAndCosineSingleSource:
         assert m1 is sentinel
         assert m2 is sentinel
         assert st_mock.call_count == 1
+
+
+class TestCandidateDiscoveryAndSafetyInvariants:
+    """Batch 9 (T9): CandidateManager disk cache must use atomic_writer, external
+    roots must be audited and fingerprinted, and core packages must have no import cycles."""
+
+    def test_candidate_disk_cache_uses_atomic_writer_not_raw_write_text(self) -> None:
+        cm_path = SRC_ROOT / "core" / "routing" / "candidate_manager.py"
+        tree = ast.parse(cm_path.read_text(encoding="utf-8"), filename=str(cm_path))
+        save_fn = next(
+            (
+                node
+                for node in ast.walk(tree)
+                if isinstance(node, ast.FunctionDef) and node.name == "_save_to_disk_cache"
+            ),
+            None,
+        )
+        assert save_fn is not None
+        raw_write_calls = [
+            node.lineno
+            for node in ast.walk(save_fn)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "write_text"
+        ]
+        assert not raw_write_calls, (
+            f"_save_to_disk_cache must use vibesop.utils.atomic_writer, "
+            f"found raw .write_text() at lines {raw_write_calls}"
+        )
+
+    def test_candidate_build_search_paths_does_not_hardcode_external_roots(self) -> None:
+        cm_path = SRC_ROOT / "core" / "routing" / "candidate_manager.py"
+        tree = ast.parse(cm_path.read_text(encoding="utf-8"), filename=str(cm_path))
+        build_fn = next(
+            (
+                node
+                for node in ast.walk(tree)
+                if isinstance(node, ast.FunctionDef) and node.name == "_build_search_paths"
+            ),
+            None,
+        )
+        assert build_fn is not None
+        src_segment = ast.get_source_segment(cm_path.read_text(encoding="utf-8"), build_fn) or ""
+        assert '".claude"' not in src_segment, (
+            "_build_search_paths must not bypass ExternalSkillLoader by adding ~/.claude/skills"
+        )
+
+    def test_no_circular_import_on_cli_or_orchestration_entrypoint(self) -> None:
+        import subprocess
+        import sys
+
+        for mod in ("vibesop.core.orchestration", "vibesop.cli.main"):
+            proc = subprocess.run(
+                [sys.executable, "-c", f"import {mod}"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode == 0, f"Fresh import of {mod} failed:\n{proc.stderr}"

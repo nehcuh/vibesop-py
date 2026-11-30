@@ -11,10 +11,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from vibesop.core.models import OrchestrationMode, OrchestrationResult, RoutingResult
-from vibesop.core.orchestration import MultiIntentDetector, PlanBuilder, PlanTracker
-from vibesop.core.orchestration.task_decomposer import TaskDecomposer
 
 if TYPE_CHECKING:
+    from vibesop.core.orchestration.multi_intent_detector import MultiIntentDetector
+    from vibesop.core.orchestration.plan_builder import PlanBuilder
+    from vibesop.core.orchestration.plan_tracker import PlanTracker
+    from vibesop.core.orchestration.task_decomposer import TaskDecomposer
     from vibesop.core.routing.triage_service import TriageService
 
 
@@ -68,12 +70,16 @@ class RouterOrchestrationMixin:
     def _get_multi_intent_detector(self) -> MultiIntentDetector:
         host = cast("_OrchestrationHost", self)
         if host._multi_intent_detector is None:
+            from vibesop.core.orchestration.multi_intent_detector import MultiIntentDetector
+
             host._multi_intent_detector = MultiIntentDetector()
         return host._multi_intent_detector
 
     def _get_task_decomposer(self) -> TaskDecomposer:
         host = cast("_OrchestrationHost", self)
         if host._task_decomposer is None:
+            from vibesop.core.orchestration.task_decomposer import TaskDecomposer
+
             llm = host._init_decomposer_llm()
             host._task_decomposer = TaskDecomposer(llm_client=llm)
         return host._task_decomposer
@@ -92,11 +98,15 @@ class RouterOrchestrationMixin:
     def _get_plan_builder(self) -> PlanBuilder:
         host = cast("_OrchestrationHost", self)
         if host._plan_builder is None:
+            from vibesop.core.orchestration.plan_builder import PlanBuilder
+
             host._plan_builder = PlanBuilder(router=self)  # pyright: ignore[reportArgumentType]
         return host._plan_builder
 
     def _get_plan_tracker(self) -> PlanTracker:
         host = cast("_OrchestrationHost", self)
         if host._plan_tracker is None:
+            from vibesop.core.orchestration.plan_tracker import PlanTracker
+
             host._plan_tracker = PlanTracker(storage_dir=host.project_root / ".vibe")
         return host._plan_tracker
