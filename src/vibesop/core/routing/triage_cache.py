@@ -9,7 +9,8 @@ LLM fails.
 Privacy & concurrency contract:
 - No raw query text or raw query tokens are persisted: keys are SHA-256 hashes
   of canonically normalized & redacted queries, and L2 similarity fingerprints
-  are truncated SHA-256 hashes of lexical tokens.
+  are HMAC-SHA256 digests keyed with a per-project ``0o600`` local salt
+  (``.vibe/triage_cache.salt``, same privacy model as ``MissCounter``).
 - Non-blocking advisory cross-process lock, atomic per-PID temp+rename writes,
   and fail-open semantics — corruption, lock contention, or any IO error
   silently degrades to "no cache" and never breaks the routing main flow.
@@ -19,15 +20,19 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import hmac
 import json
 import logging
 import os
+import re
+import secrets
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from vibesop.core.observability.task_id import normalize_query
+from vibesop.core.routing.intent_constraints import _NEGATED
 from vibesop.core.routing.lexical_recall import lexical_tokens
 from vibesop.utils.redaction import redact_sensitive
 
@@ -41,8 +46,13 @@ _TOKEN_HASH_LENGTH = 12
 #: is permitted (prevents short 1-2 word queries from colliding).
 MIN_SIMILAR_TOKENS = 3
 
-#: Minimum Jaccard similarity over hashed lexical tokens for an L2 positive hit.
+#: Minimum Jaccard similarity over salted token fingerprints for an L2 positive hit.
 SIMILARITY_THRESHOLD = 0.80
+
+_XML_WRAPPER_RE = re.compile(
+    r"^\s*<[a-zA-Z_][\w\-]*(?:\s[^>]*)?>(.*?)</[a-zA-Z_][\w\-]*>\s*$",
+    re.DOTALL,
+)
 
 __all__ = [
     "MAX_ENTRIES",
@@ -89,15 +99,15 @@ class TriageCacheStats:
 
 
 class TriageCache:
-    """File-backed cross-process cache of triage results with L1 exact + L2 token-hash similarity."""
+    """File-backed cross-process cache of triage results with L1 exact + L2 salted token-similarity."""
 
     # Entries missing this version (or carrying a different one) were written
     # under older semantics and must not surface as fresh hits or last-good
     # fallbacks.
     # v3: structured-only triage + negative caching + selected_candidate_hash
-    # v4: canonical NFKC/punctuation query normalization + privacy-preserving
-    #     hashed token fingerprints for L2 similarity hits.
-    SCHEMA_VERSION = 4
+    # v4: canonical NFKC/punctuation query normalization + unsalted token hashes
+    # v5: per-project salted HMAC token fingerprints + negation polarity gate
+    SCHEMA_VERSION = 5
 
     # No-match entries (skill_id None) amortize repeat LLM calls for the
     # chat/QA traffic that dominates hook queries, but stale negatives are
@@ -107,6 +117,8 @@ class TriageCache:
     def __init__(self, storage_dir: str | Path = ".vibe") -> None:
         self.cache_path = Path(storage_dir) / "triage_cache.json"
         self.lock_path = Path(storage_dir) / "triage_cache.lock"
+        self.salt_path = Path(storage_dir) / "triage_cache.salt"
+        self._salt: bytes | None = None
         self._stats = TriageCacheStats()
 
     @property
@@ -118,10 +130,48 @@ class TriageCache:
         """Return cache statistics as a JSON-friendly dict."""
         return self._stats.to_dict()
 
+    def _get_salt(self) -> bytes:
+        """Load or create a per-project 0o600 salt for HMAC token fingerprints."""
+        if self._salt is not None:
+            return self._salt
+        try:
+            if self.salt_path.exists():
+                raw = self.salt_path.read_text(encoding="utf-8").strip()
+                if raw:
+                    self._salt = raw.encode("utf-8")
+                    return self._salt
+            self.salt_path.parent.mkdir(parents=True, exist_ok=True)
+            generated = secrets.token_hex(32)
+            fd = os.open(
+                self.salt_path,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                0o600,
+            )
+            try:
+                os.write(fd, generated.encode("utf-8"))
+            finally:
+                os.close(fd)
+            self._salt = generated.encode("utf-8")
+            return self._salt
+        except FileExistsError:
+            raw = self.salt_path.read_text(encoding="utf-8").strip()
+            self._salt = raw.encode("utf-8") if raw else b"fallback-ephemeral"
+            return self._salt
+        except OSError:
+            # Fail-open fallback when storage_dir is read-only: ephemeral salt.
+            self._salt = secrets.token_bytes(16)
+            return self._salt
+
     @staticmethod
-    def normalize_for_key(query: str) -> str:
-        """Canonical redaction + NFKC/XML/casefold/punctuation normalization."""
-        redacted = redact_sensitive(query)
+    def _strip_xml_wrapper(query: str) -> str:
+        match = _XML_WRAPPER_RE.match(query)
+        return match.group(1) if match else query
+
+    @classmethod
+    def normalize_for_key(cls, query: str) -> str:
+        """Strip outer XML wrapper, redact secrets, then apply canonical normalization."""
+        unwrapped = cls._strip_xml_wrapper(query)
+        redacted = redact_sensitive(unwrapped)
         normalized = normalize_query(redacted)
         if normalized:
             return normalized
@@ -133,31 +183,35 @@ class TriageCache:
         normalized = cls.normalize_for_key(query)
         return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
-    @classmethod
-    def token_fingerprints(cls, query: str) -> list[str]:
-        """Privacy-preserving sorted token hashes for L2 Jaccard similarity.
+    @staticmethod
+    def _has_negation(query: str) -> bool:
+        return bool(_NEGATED.search(query))
 
-        Raw lexical tokens are never written to disk; only truncated SHA-256
-        digests are stored.
+    def token_fingerprints(self, query: str) -> list[str]:
+        """Privacy-preserving salted HMAC token digests for L2 Jaccard similarity.
+
+        Raw lexical tokens are never written to disk; digests are keyed with a
+        per-project 0o600 salt to defeat offline dictionary inversion, and
+        redaction placeholders (``redacted_*``) are excluded so they cannot
+        inflate similarity across unrelated redacted queries.
         """
-        normalized = cls.normalize_for_key(query)
+        normalized = self.normalize_for_key(query)
         if not normalized:
             return []
-        tokens = lexical_tokens(normalized)
+        tokens = [t for t in lexical_tokens(normalized) if not t.startswith("redacted_")]
         if not tokens:
             return []
+        salt = self._get_salt()
         return sorted(
-            {hashlib.sha256(tok.encode("utf-8")).hexdigest()[:_TOKEN_HASH_LENGTH] for tok in tokens}
+            {
+                hmac.new(salt, tok.encode("utf-8"), hashlib.sha256).hexdigest()[:_TOKEN_HASH_LENGTH]
+                for tok in tokens
+            }
         )
 
     @staticmethod
     def candidates_hash(candidates: list[dict[str, Any]]) -> str:
-        """Fingerprint routing-relevant metadata, independent of list order.
-
-        Skills retaining an ID may change intent or applicability. Incidental
-        usage stats do not invalidate decisions; source and governance do.
-        Schema version separates pre-hybrid decisions from the current policy.
-        """
+        """Fingerprint routing-relevant metadata, independent of list order."""
         fields = (
             "id",
             "name",
@@ -187,19 +241,16 @@ class TriageCache:
         *,
         allow_similar: bool = True,
         similarity_threshold: float = SIMILARITY_THRESHOLD,
+        record_miss: bool = True,
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         """Look up ``query``; returns ``(fresh_entry, stale_entry)``.
 
-        1. L1 exact lookup on the canonically normalized query hash. A fresh
-           entry (within TTL and matching ``candidates_hash``) is returned in
-           the first slot; an expired or candidate-mismatched entry is returned
-           in the second slot as a last-good fallback.
+        1. L1 exact lookup on the canonically normalized query hash.
         2. L2 similarity lookup (when L1 missed and ``allow_similar=True``):
-           matches fresh positive entries for the exact same candidate pool
-           whose hashed lexical token set clears ``similarity_threshold`` with
-           at least ``MIN_SIMILAR_TOKENS`` overlapping tokens.
-
-        Any failure (contention, corruption, IO) yields ``(None, None)``.
+           matches fresh positive entries for the exact same candidate pool and
+           negation polarity whose salted token set clears
+           ``similarity_threshold`` with at least ``MIN_SIMILAR_TOKENS``
+           overlapping tokens, breaking ties by newest timestamp.
         """
         try:
             from vibesop.utils.file_lock import cross_process_lock
@@ -207,7 +258,8 @@ class TriageCache:
             with cross_process_lock(self.lock_path, blocking=False):
                 data = self._read()
             if not data:
-                self._stats.misses += 1
+                if record_miss:
+                    self._stats.misses += 1
                 return None, None
             key = self.key_for(query)
             now = time.time()
@@ -215,17 +267,13 @@ class TriageCache:
             entry = data.get(key)
             if isinstance(entry, dict):
                 if entry.get("v") != self.SCHEMA_VERSION:
-                    # Self-heal: evict the incompatible entry instead of letting
-                    # it squat in the file forever (it can never hit again).
-                    # Re-read under the lock so pop+write is atomic against a
-                    # concurrent store (the read above already released it);
-                    # contention just skips the eviction.
                     with cross_process_lock(self.lock_path, blocking=False):
                         data = self._read()
                         if data and data.get(key, {}).get("v") != self.SCHEMA_VERSION:
                             data.pop(key, None)
                             self._write(data)
-                    self._stats.misses += 1
+                    if record_miss:
+                        self._stats.misses += 1
                     return None, None
                 age_seconds = now - float(entry.get("ts", 0))
                 effective_ttl = (
@@ -258,11 +306,13 @@ class TriageCache:
                     self._stats.similar_hits += 1
                     return similar, None
 
-            self._stats.misses += 1
+            if record_miss:
+                self._stats.misses += 1
             return None, None
         except Exception as e:  # cache must never break routing
             logger.debug("Triage cache lookup unavailable: %s", e)
-            self._stats.misses += 1
+            if record_miss:
+                self._stats.misses += 1
             return None, None
 
     def _lookup_similar(
@@ -275,27 +325,29 @@ class TriageCache:
         ttl_hours: float,
         similarity_threshold: float,
     ) -> dict[str, Any] | None:
-        """L2 privacy-preserving Jaccard similarity lookup over hashed lexical tokens."""
+        """L2 privacy-preserving Jaccard similarity lookup over salted lexical tokens."""
         query_hashes = set(self.token_fingerprints(query))
         if len(query_hashes) < MIN_SIMILAR_TOKENS:
             return None
 
+        query_negated = self._has_negation(query)
         ttl_seconds = ttl_hours * 3600
         best_entry: dict[str, Any] | None = None
-        best_sim = 0.0
+        best_key: tuple[float, float] = (0.0, 0.0)
 
         for entry in data.values():
             if not isinstance(entry, dict):
                 continue
             if entry.get("v") != self.SCHEMA_VERSION:
                 continue
-            # Never approximate-match negative entries (a new slightly different
-            # query could legitimately need a skill).
             if not entry.get("skill_id"):
                 continue
             if entry.get("candidates_hash") != cand_hash:
                 continue
-            if now - float(entry.get("ts", 0)) > ttl_seconds:
+            if bool(entry.get("negated", False)) != query_negated:
+                continue
+            ts = float(entry.get("ts", 0))
+            if now - ts > ttl_seconds:
                 continue
             stored_hashes = entry.get("token_hashes")
             if not isinstance(stored_hashes, list) or len(stored_hashes) < MIN_SIMILAR_TOKENS:
@@ -308,15 +360,16 @@ class TriageCache:
             if union == 0:
                 continue
             sim = overlap / union
-            if sim >= similarity_threshold and sim > best_sim:
-                best_sim = sim
+            cand_key = (sim, ts)
+            if sim >= similarity_threshold and cand_key > best_key:
+                best_key = cand_key
                 best_entry = entry
 
         if best_entry is None:
             return None
         hit = dict(best_entry)
         hit["_cache_match"] = "similar"
-        hit["_cache_similarity"] = round(best_sim, 3)
+        hit["_cache_similarity"] = round(best_key[0], 3)
         return hit
 
     def store(
@@ -324,8 +377,14 @@ class TriageCache:
         query: str,
         candidates: list[dict[str, Any]],
         route: dict[str, Any],
+        *,
+        index_similar: bool = True,
     ) -> None:
-        """Persist a triage result; evicts oldest entries past MAX_ENTRIES."""
+        """Persist a triage result; evicts oldest entries past MAX_ENTRIES.
+
+        Set ``index_similar=False`` for conversation-wrapped queries so prior
+        turns never pollute L2 similarity lookups.
+        """
         try:
             from vibesop.utils.file_lock import cross_process_lock
 
@@ -345,9 +404,10 @@ class TriageCache:
                             if str(c.get("id", "")).lower() == str(route["skill_id"]).lower()
                         ]
                     ),
+                    "negated": self._has_negation(query),
                     "ts": time.time(),
                 }
-                if route.get("skill_id"):
+                if index_similar and route.get("skill_id"):
                     fps = self.token_fingerprints(query)
                     if len(fps) >= MIN_SIMILAR_TOKENS:
                         entry["token_hashes"] = fps
@@ -384,8 +444,6 @@ class TriageCache:
 
     def _write(self, data: dict[str, Any]) -> None:
         self.cache_path.parent.mkdir(parents=True, exist_ok=True)
-        # Per-process tmp name: two processes writing concurrently must not
-        # interleave on a shared tmp file.
         tmp_path = self.cache_path.with_suffix(f".{os.getpid()}.tmp")
         with tmp_path.open("w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False)

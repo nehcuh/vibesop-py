@@ -14,26 +14,41 @@ SRC_ROOT = Path(__file__).resolve().parents[2] / "src" / "vibesop"
 
 
 def _imported_from(path: Path) -> set[tuple[str, str]]:
-    """Return {(module, imported_name)} for all ImportFrom nodes in *path*."""
+    """Return {(module, imported_name)} for Import and ImportFrom (incl. relative) in *path*."""
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    rel_parts = path.relative_to(SRC_ROOT).with_suffix("").parts
+    pkg_parts = ("vibesop", *rel_parts[:-1])
     imports: set[tuple[str, str]] = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module:
+        if isinstance(node, ast.Import):
             for alias in node.names:
-                imports.add((node.module, alias.name))
+                imports.add((alias.name, "*"))
+        elif isinstance(node, ast.ImportFrom):
+            if node.level > 0:
+                base = pkg_parts[: len(pkg_parts) - (node.level - 1)]
+                mod = ".".join((*base, node.module)) if node.module else ".".join(base)
+            else:
+                mod = node.module or ""
+            if mod:
+                for alias in node.names:
+                    imports.add((mod, alias.name))
     return imports
 
 
 class TestQueryNormalizationSingleSource:
-    """Batch 1 (T1): cache & tracker modules must reuse canonical query normalizers."""
+    """Batch 1 (T1): cache & tracker modules must reuse canonical query normalizers
+    while preserving technical symbols where semantically required (market search)."""
 
     def test_triage_cache_uses_canonical_normalize_query(self) -> None:
         imports = _imported_from(SRC_ROOT / "core" / "routing" / "triage_cache.py")
         assert ("vibesop.core.observability.task_id", "normalize_query") in imports
 
-    def test_market_cache_uses_canonical_normalize_query(self) -> None:
-        imports = _imported_from(SRC_ROOT / "market" / "cache.py")
-        assert ("vibesop.core.observability.task_id", "normalize_query") in imports
+    def test_market_cache_preserves_technical_symbols(self) -> None:
+        from vibesop.market.cache import normalize_query
+
+        assert normalize_query("C++") != normalize_query("C#")
+        assert normalize_query("C++") != normalize_query("C")
+        assert normalize_query("  C++  ") == normalize_query("c++")
 
     def test_missed_query_tracker_reuses_miss_counter_normalizer(self) -> None:
         imports = _imported_from(SRC_ROOT / "core" / "skills" / "missed_query_tracker.py")
@@ -47,7 +62,7 @@ class TestCacheWiringInvariants:
     def test_router_factory_and_unified_do_not_import_dead_cache_manager(self) -> None:
         for rel in ("core/routing/router_factory.py", "core/routing/unified.py"):
             imports = _imported_from(SRC_ROOT / rel)
-            assert ("vibesop.core.routing.cache", "CacheManager") not in imports, (
+            assert not any(mod == "vibesop.core.routing.cache" for mod, _ in imports), (
                 f"{rel} must not re-wire deprecated CacheManager"
             )
 
@@ -73,6 +88,11 @@ class TestCacheWiringInvariants:
         res_b = matcher.match("debug sql", pool_b)
         assert [r.skill_id for r in res_a] == ["skill-a"]
         assert [r.skill_id for r in res_b] == ["skill-b"]
+
+        # Verify bounded LRU eviction past _MAX_CACHE_SIZE.
+        for i in range(matcher._MAX_CACHE_SIZE + 25):
+            matcher.match(f"debug sql query {i}", pool_a)
+        assert len(matcher._cache) <= matcher._MAX_CACHE_SIZE
 
     def test_tfidf_matcher_caches_candidate_vectors_on_fit(self) -> None:
         from vibesop.core.matching.strategies import MatcherConfig, TFIDFMatcher
@@ -125,10 +145,18 @@ class TestDecompositionSkillRecallInvariants:
         )
         assert ranked[0].startswith("ops/helm-deploy:")
 
-    def test_triage_recall_uses_per_pid_atomic_tmp(self) -> None:
-        source = (SRC_ROOT / "core" / "routing" / "triage_recall.py").read_text(encoding="utf-8")
-        assert "os.getpid()" in source
-        assert '.with_suffix(".tmp")' not in source
+    def test_triage_recall_sweeps_stale_pid_tmp_and_writes_atomically(self, tmp_path: Path) -> None:
+        from vibesop.core.routing.triage_recall import EmbeddingRecall
+
+        recall = EmbeddingRecall(tmp_path)
+        stale_tmp = tmp_path / "skill_embeddings.999999.tmp"
+        stale_tmp.write_text('{"partial": true', encoding="utf-8")
+
+        recall._write_cache({"skill-a": {"content_hash": "abc", "model": "m", "embedding": [1.0]}})
+        loaded = recall._read_cache()
+        assert "skill-a" in loaded
+        assert not stale_tmp.exists()
+        assert list(tmp_path.glob("skill_embeddings.*.tmp")) == []
 
 
 class TestRecommenderAndMultiIntentInvariants:

@@ -804,3 +804,80 @@ class TestCanonicalNormalizationAndL2Similarity:
         service._llm.call.assert_called_once()
         assert service.cache_stats is not None
         assert service.cache_stats["exact_hits"] == 0
+
+    def test_l2_similarity_blocks_negated_polarity_mismatch(self, tmp_path) -> None:
+        """Review 1 P2-1: negated query must never L2-hit affirmative entry."""
+        cache = TriageCache(tmp_path)
+        cache.store("排查数据库死锁问题", _CANDIDATES, _ROUTE)
+        fresh, _ = cache.lookup("不要排查数据库死锁问题", _CANDIDATES, ttl_hours=72)
+        assert fresh is None
+
+        cache.store("deploy kubernetes helm chart to production", _CANDIDATES, _ROUTE)
+        fresh2, _ = cache.lookup(
+            "do not deploy kubernetes helm chart to production", _CANDIDATES, ttl_hours=72
+        )
+        assert fresh2 is None
+
+    def test_token_fingerprints_are_project_salted_not_static_sha256(self, tmp_path) -> None:
+        """Review 1 P1-3: token fingerprints must use per-project local salt (0o600)."""
+        import hashlib
+
+        cache_a = TriageCache(tmp_path / "proj_a")
+        cache_b = TriageCache(tmp_path / "proj_b")
+        fps_a = cache_a.token_fingerprints("debug postgres connection timeout")
+        fps_b = cache_b.token_fingerprints("debug postgres connection timeout")
+        assert fps_a != fps_b
+        assert cache_a.salt_path.exists()
+        unsalted_postgres = hashlib.sha256(b"postgres").hexdigest()[:12]
+        assert unsalted_postgres not in fps_a
+
+    def test_augmented_multiturn_does_not_false_hit_l2_or_poison_standalone(self, tmp_path) -> None:
+        """Review 1 P1-1 & P1-2: conversation-wrapped prompts must never enter L2
+        similarity or poison the standalone cache key."""
+        cache = TriageCache(tmp_path)
+        service = _make_service(cache)
+        service._llm.call.return_value = MagicMock(
+            content='{"skill_id": "skill-a", "confidence": 0.9}',
+            model="test",
+            input_tokens=5,
+            output_tokens=5,
+        )
+        ctx = MagicMock()
+        ctx.recent_queries = [
+            "debug database connection pool timeout error in postgres",
+            "check postgres slow queries and lock waits",
+        ]
+        # Elliptical follow-up ("fix it") gets wrapped with recent_queries.
+        res1 = service.try_ai_triage("fix it", _CANDIDATES, context=ctx)
+        assert res1 is not None
+        assert res1.match.skill_id == "skill-a"
+
+        # Bare standalone "fix it" must NOT be poisoned by context-conditioned turn.
+        fresh_bare, _ = cache.lookup("fix it", _CANDIDATES, ttl_hours=72)
+        assert fresh_bare is None
+
+        # A different follow-up under the same conversation history must NOT L2-hit skill-a.
+        service._llm.call.return_value = MagicMock(
+            content='{"skill_id": "skill-b", "confidence": 0.9}',
+            model="test",
+            input_tokens=5,
+            output_tokens=5,
+        )
+        res2 = service.try_ai_triage("write unit tests", _CANDIDATES, context=ctx)
+        assert res2 is not None
+        assert res2.match.skill_id == "skill-b"
+        assert service._llm.call.call_count == 2
+
+    def test_multiturn_recovery_does_not_double_count_misses(self, tmp_path) -> None:
+        """Review 1 P2-2: recovered multi-turn hit should count 1 hit and 0 misses."""
+        cache = TriageCache(tmp_path)
+        _store(cache, query="排查数据库死锁问题")
+        service = _make_service(cache)
+        ctx = MagicMock()
+        ctx.recent_queries = ["刚刚看了下日志"]
+
+        res = service.try_ai_triage("排查数据库死锁问题", _CANDIDATES, context=ctx)
+        assert res is not None
+        assert cache.stats.exact_hits == 1
+        assert cache.stats.misses == 0
+        assert cache.stats.hit_rate == pytest.approx(1.0)

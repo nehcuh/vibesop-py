@@ -5,10 +5,9 @@ from __future__ import annotations
 import json
 import logging
 import time
+import unicodedata
 from pathlib import Path
 from typing import Any
-
-from vibesop.core.observability.task_id import normalize_query as _canonical_normalize_query
 
 logger = logging.getLogger(__name__)
 
@@ -24,9 +23,8 @@ PARTIAL_CACHE_TTL_SECONDS = 5 * 60
 
 
 def normalize_query(query: str) -> str:
-    """Normalize a query string for use as a cache key via canonical task_id normalizer."""
-    normalized = _canonical_normalize_query(query)
-    return normalized if normalized else " ".join(query.lower().split())
+    """Normalize a market search query while preserving technical symbols (c++, c#, .net)."""
+    return " ".join(unicodedata.normalize("NFKC", query).casefold().split())
 
 
 def get_cached(key: str, cache_file: Path | None = None) -> list[dict[str, Any]] | None:

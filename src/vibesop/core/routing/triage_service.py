@@ -20,7 +20,7 @@ from vibesop.core.routing.intent_constraints import (
     workflow_requested,
 )
 from vibesop.core.routing.layers import LayerResult
-from vibesop.core.routing.lexical_recall import bm25_recall, fuse_rankings
+from vibesop.core.routing.lexical_recall import bm25_recall, fuse_rankings, lexical_tokens
 from vibesop.core.routing.triage_cache import TriageCache
 from vibesop.core.routing.triage_recall import DEFAULT_MIN_SIMILARITY, EmbeddingRecall
 
@@ -48,6 +48,14 @@ _NONE_TOKENS = frozenset({"none", "null", "n/a", "no-match", "nomatch", "no_matc
 
 # Continuation cues that tie the current prompt to prior conversation turns.
 _CONTINUATION_MARKERS = ("还是", "再", "继续", "也", "另外", "还有")
+
+# Broader Chinese/English anaphora & ellipsis cues that must NEVER bypass
+# conversation context to recover a standalone cache entry (Review 1 P1-2).
+_STANDALONE_RECOVERY_BLOCK_RE = re.compile(
+    r"(?:还是|再|继续|也|另外|还有|这个|那个|这些|那些|它|它们|同上|一下|看看|改改|试试)"
+    r"|\b(?:it|this|that|these|those|them|again|continue|retry|same|more|yes|ok|okay|sure)\b",
+    re.IGNORECASE,
+)
 
 
 def _resolve_vibe_dir(cache_dir: str | Path) -> Path:
@@ -244,16 +252,30 @@ class TriageService:
         }
         if cache_enabled and self._triage_cache is not None:
             ttl_hours = self._cache_ttl_hours()
-            fresh_entry, stale_entry = self._triage_cache.lookup(
-                augmented_query, candidates, ttl_hours
+            is_augmented = augmented_query != query
+            can_recover_standalone = (
+                is_augmented
+                and not has_continuation
+                and not _STANDALONE_RECOVERY_BLOCK_RE.search(query)
+                and len(set(lexical_tokens(query))) >= 3
             )
-            # Multi-turn hit recovery: when a self-contained short query was
-            # augmented with prior turns solely due to length (no continuation
-            # cue), also check the standalone normalized query so prior-turn
+            # Never run L2 similarity on conversation-wrapped prompts (prior
+            # turns dominate token overlap and would false-hit unrelated
+            # follow-ups — Review 1 P1-1).
+            fresh_entry, stale_entry = self._triage_cache.lookup(
+                augmented_query,
+                candidates,
+                ttl_hours,
+                allow_similar=not is_augmented,
+                record_miss=not can_recover_standalone,
+            )
+            # Multi-turn hit recovery: when a self-contained short query (no
+            # continuation/anaphora cues and >=3 distinct lexical tokens) was
+            # wrapped solely due to length, check the standalone cache so prior
             # history does not destroy cross-turn cache hit rate.
-            if fresh_entry is None and augmented_query != query and not has_continuation:
+            if fresh_entry is None and can_recover_standalone:
                 raw_fresh, raw_stale = self._triage_cache.lookup(
-                    query, candidates, ttl_hours, allow_similar=True
+                    query, candidates, ttl_hours, allow_similar=True, record_miss=True
                 )
                 if raw_fresh is not None:
                     fresh_entry = raw_fresh
@@ -512,11 +534,16 @@ class TriageService:
                     )
                     if cache_enabled and self._triage_cache is not None:
                         # Hash the governed candidate pool so a later lookup can
-                        # run before the prefilter (see lookup above).
-                        route_dict = result.to_dict()
-                        self._triage_cache.store(augmented_query, candidates, route_dict)
-                        if augmented_query != query and not has_continuation:
-                            self._triage_cache.store(query, candidates, route_dict)
+                        # run before the prefilter (see lookup above). Never
+                        # index conversation-wrapped prompts into L2 similarity,
+                        # and never dual-store context-conditioned decisions
+                        # under the bare standalone query key (Review 1 P1-1/P1-2).
+                        self._triage_cache.store(
+                            augmented_query,
+                            candidates,
+                            result.to_dict(),
+                            index_similar=(augmented_query == query),
+                        )
                     self._unstructured_drops = 0
                     return LayerResult(match=result, layer=RoutingLayer.AI_TRIAGE)
 

@@ -28,11 +28,11 @@
 | Batch 1 | T1: 统一 Query 归一化 + 根治 `TriageCache` 命中率 + 近似命中层 + 统计 | `86c9a02c` | ✅ 完成 | B1 | ✅ 移除 `market/cache.py` 规范导入被 `TestQueryNormalizationSingleSource` 拦住 | — |
 | Batch 2 | T2: 移除死代码 `CacheManager` 接线 + 修路径与 Matcher 缓存 | `97ab236e` | ✅ 完成 | B2, B3 | ✅ 在 `router_factory.py` 重新导入 `CacheManager` 被 `TestCacheWiringInvariants` 拦住 | — |
 | Batch 3 | T3: 修复 `_build_decomposition_skills` 统一复用 `bm25_recall` | `0c3ae2c9` | ✅ 完成 | B4, B5 | ✅ 在 `triage_recall.py` 恢复共享 `.tmp` 被 `TestDecompositionSkillRecallInvariants` 拦住 | — |
-| Review 1 | 独立子 Agent 审查（Batch 1–3） | — | 🔄 进行中 | — | — | 审查中 |
+| Review 1 | 独立子 Agent 审查（Batch 1–3） | pending | ✅ 已闭环 | 3×P1 + 5×P2 | ✅ 全部吸收修复（0o600 盐 HMAC、多轮 L2 隔离、否定极性门控、统计不重计、c++/c# 保留、Matcher 缓存与守卫加固） | REQUEST_CHANGES → 已全部修复 |
 | Batch 4 | T4: 修复 `integrations/skill_recommender.py` 与 `MultiIntentDetector` 污染 | `59bad986` | ✅ 完成 | B6 | ✅ 取消 `MultiIntentDetector` 推荐过滤被 `TestRecommenderAndMultiIntentInvariants` 拦住 | — |
 | Batch 5 | T5: 收敛 3 套显式技能解析器 | `bf138ba7` | ✅ 完成 | B7 | ✅ 移除 `intent_interceptor.py` 对 `extract_explicit_skill_token` 的委托被 `TestExplicitSkillParsingSingleSource` 拦住 | — |
-| Batch 6 | T6: 修复子智能体适配契约 (`LightweightRouter`/`PlanBuilder`) + `PARALLEL_KEYWORDS` | pending | ✅ 完成 | B8, B9, B10 | ✅ 在 `PARALLEL_KEYWORDS` 重新混入 `"之后"` 被 `TestSubAgentAndOrchestrationContractInvariants` 拦住 | — |
-| Review 2 | 独立子 Agent 审查（Batch 4–6） | — | ⏳ pending | — | — | — |
+| Batch 6 | T6: 修复子智能体适配契约 (`LightweightRouter`/`PlanBuilder`) + `PARALLEL_KEYWORDS` | `786a1096` | ✅ 完成 | B8, B9, B10 | ✅ 在 `PARALLEL_KEYWORDS` 重新混入 `"之后"` 被 `TestSubAgentAndOrchestrationContractInvariants` 拦住 | — |
+| Review 2 | 独立子 Agent 审查（Batch 4–6 + Review 1 修复） | — | 🔄 进行中 | — | — | 审查中 |
 | Batch 7 | T7: 修复 `UnifiedRouter` 配置/上下文传播 + `Orchestrator` LLM 接线 | — | ⏳ pending | — | — | — |
 | Batch 8 | T8: 统一 Embedding 单例与 `cosine_similarity` | — | ⏳ pending | — | — | — |
 | Batch 9 | T9: 修复 `CandidateManager` 沙箱 `PermissionError` 与外部技能安全审计绕过 | — | ⏳ pending | — | — | — |

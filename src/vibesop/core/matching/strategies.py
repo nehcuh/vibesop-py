@@ -103,7 +103,15 @@ class KeywordMatcher:
         top_k: int = 10,
     ) -> list[MatchResult]:
         """Match query against candidates using keyword detection."""
-        pool_sig = tuple(str(c.get("id", "")) for c in candidates)
+        pool_sig = tuple(
+            (
+                str(c.get("id", "")),
+                str(c.get("name", "")),
+                str(c.get("description", "")),
+                tuple(str(k) for k in (c.get("keywords") or [])),
+            )
+            for c in candidates
+        )
         cache_key = f"keyword:{self._config.min_confidence}:{hash(pool_sig)}:{query}"
         if self._config.use_cache and cache_key in self._cache:
             self._cache.move_to_end(cache_key)
@@ -440,11 +448,14 @@ class TFIDFMatcher:
         self._tfidf_calc.fit(documents)
         # Pre-compute & cache candidate TF-IDF vectors keyed by (skill_id -> (text, vec))
         # so match() avoids re-tokenizing and re-transforming every candidate per query.
-        self._candidate_vectors = {
-            skill_id: (text, self._tfidf_calc.transform(tokens))
-            for (skill_id, text), tokens in zip(candidate_texts, documents, strict=True)
-            if skill_id
-        }
+        if self._config.use_cache:
+            self._candidate_vectors = {
+                skill_id: (text, self._tfidf_calc.transform(tokens))
+                for (skill_id, text), tokens in zip(candidate_texts, documents, strict=True)
+                if skill_id
+            }
+        else:
+            self._candidate_vectors = {}
         # Pool-level IDF for the anchor gate (shares the candidate-token
         # definition with KeywordMatcher so both matchers gate identically).
         # Skip degenerate pools (<2 docs): every token would get w=1.0,
@@ -605,6 +616,7 @@ class TFIDFMatcher:
             # pool must not keep gating on stale fit/IDF statistics.
             self._fitted = False
             self._idf = None
+            self._candidate_vectors.clear()
 
     def get_capabilities(self) -> MatcherCapabilitiesDict:
         return {
