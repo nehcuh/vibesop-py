@@ -818,10 +818,20 @@ class TestCandidateSearchTextAndCliJsonInvariants:
             "core/matching/strategies.py",
             "core/observability/promote_verifier.py",
         ):
-            imports = _imported_from(SRC_ROOT / rel)
+            path = SRC_ROOT / rel
+            imports = _imported_from(path)
             assert ("vibesop.core.matching.tokenizers", "candidate_search_text") in imports, (
                 f"{rel} must import canonical candidate_search_text"
             )
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            calls = [
+                n
+                for n in ast.walk(tree)
+                if isinstance(n, ast.Call)
+                and isinstance(n.func, ast.Name)
+                and n.func.id == "candidate_search_text"
+            ]
+            assert calls, f"{rel} imports candidate_search_text but never calls it"
 
         sample = {
             "id": "builtin/sql-debug",
@@ -843,6 +853,18 @@ class TestCandidateSearchTextAndCliJsonInvariants:
             "db-incident",
         ):
             assert field in expected
+
+        # Edge cases: None fields, duplicate id==name, whitespace, str/set values
+        edge = {
+            "id": "  my/skill  ",
+            "name": "my/skill",
+            "description": None,
+            "intent": "   ",
+            "triggers": "run check",
+            "keywords": {"zeta", "alpha"},
+            "scenarios": ["  "],
+        }
+        assert candidate_search_text(edge) == "my/skill run check alpha zeta"
 
     def test_get_llm_for_understanding_does_not_console_print(self) -> None:
         cfg_path = SRC_ROOT / "core" / "llm_config.py"
@@ -870,10 +892,20 @@ class TestCandidateSearchTextAndCliJsonInvariants:
             f"found console/print calls at lines {print_calls}"
         )
 
-    def test_cli_route_json_minimal_outputs_pure_parseable_json(self) -> None:
+    def test_cli_route_json_minimal_outputs_pure_parseable_json(self, tmp_path: Path) -> None:
         import json
+        import os
         import subprocess
         import sys
+
+        isolated_env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.endswith("_API_KEY")
+            and k not in {"CLAUDECODE", "CLAUDE_CODE", "ANTHROPIC_MODEL", "OPENAI_BASE_URL"}
+        }
+        isolated_env["HOME"] = str(tmp_path)
+        isolated_env["VIBE_AI_TRIAGE_ENABLED"] = "0"
 
         proc = subprocess.run(
             [
@@ -885,6 +917,8 @@ class TestCandidateSearchTextAndCliJsonInvariants:
                 "--json",
                 "--minimal",
             ],
+            cwd=tmp_path,
+            env=isolated_env,
             capture_output=True,
             text=True,
             check=False,
@@ -893,8 +927,14 @@ class TestCandidateSearchTextAndCliJsonInvariants:
         parsed = json.loads(proc.stdout)
         assert isinstance(parsed, dict)
         assert "skill_id" in parsed
-        assert "Using Agent's LLM" not in proc.stdout
-        assert "Using Agent's LLM" not in proc.stderr
+        for banner in (
+            "Using Agent's LLM",
+            "Using env LLM",
+            "Using default LLM",
+            "Using VibeSOP config",
+        ):
+            assert banner not in proc.stdout
+            assert banner not in proc.stderr
 
 
 class TestExceptionsAndPublicExportsInvariants:
@@ -947,5 +987,48 @@ class TestExceptionsAndPublicExportsInvariants:
             assert isinstance(exported, list) and exported, (
                 f"{mod_name} must define a non-empty __all__"
             )
+            assert len(exported) == len(set(exported)), (
+                f"{mod_name}.__all__ contains duplicate entries: {exported}"
+            )
             for sym in exported:
                 assert hasattr(mod, sym), f"{mod_name}.__all__ lists missing symbol {sym!r}"
+
+    def test_canonical_implementations_doc_symbols_all_resolve(self) -> None:
+        import importlib
+        import re
+
+        doc_path = SRC_ROOT.parent.parent / "docs" / "architecture" / "canonical-implementations.md"
+        text = doc_path.read_text(encoding="utf-8")
+        # Extract all backtick-quoted `vibesop.<dotted.path>` references in section 1 table
+        table_section = text.split("## 2.", maxsplit=1)[0]
+        refs = sorted(set(re.findall(r"`(vibesop\.[a-zA-Z0-9_.]+)(?:\([^`]*\))?`", table_section)))
+        assert refs, (
+            "Expected canonical vibesop.* symbol references in canonical-implementations.md"
+        )
+
+        unresolved: list[str] = []
+        for ref in refs:
+            # Try importing as a module first; otherwise peel off attributes from the right
+            parts = ref.split(".")
+            resolved = False
+            for split_idx in range(len(parts), 1, -1):
+                mod_name = ".".join(parts[:split_idx])
+                attrs = parts[split_idx:]
+                try:
+                    obj: Any = importlib.import_module(mod_name)
+                except ImportError:
+                    continue
+                ok = True
+                for attr in attrs:
+                    if not hasattr(obj, attr):
+                        ok = False
+                        break
+                    obj = getattr(obj, attr)
+                if ok:
+                    resolved = True
+                    break
+            if not resolved:
+                unresolved.append(ref)
+        assert not unresolved, (
+            f"canonical-implementations.md lists unresolved vibesop symbols: {unresolved}"
+        )

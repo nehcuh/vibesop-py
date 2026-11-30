@@ -1,7 +1,7 @@
 # Routing System Architecture
 
 > **Version**: 8.8.0
-> **Last Updated**: 2026-09-02
+> **Last Updated**: 2026-11-30
 >
 > 对外「技能路由是什么、实验说明了什么」见 **[技能路由对外叙事](../skill-routing-explained.md)**。  
 > 本文只保留实现：级联、置信度、代码入口。不要用本文当产品宣传稿。  
@@ -61,11 +61,9 @@ the minimum confidence threshold), **Fallback LLM** (last-resort raw LLM).
 
 **Implementation**: `extract_explicit_skill_token()` & `check_explicit_override()` in `core/routing/explicit_layer.py`
 
-**Patterns Detected** (all gated by `intent_clauses` to ignore negated/quoted mentions):
-- `/review` → `gstack/review`
-- `@code-review` → `builtin/code-review`
-- `!systematic-debugging` → `systematic-debugging` (supports unique namespace suffix resolution; multi-pack ambiguity fails closed)
-- `use tdd` / `调用 debug` / `使用 code-review` → matched candidate skill
+**Patterns Detected**:
+- Priority 0/1 start-of-query prefixes: `/review`, `@code-review`, `!systematic-debugging` (supports unique namespace suffix resolution; multi-pack ambiguity fails closed)
+- Priority 2 verb patterns (gated by `intent_clauses` to ignore negated/quoted mentions): `use code-review`, `use skill tdd`, `调用 systematic-debugging`, `使用技能 debug` (bare single-word suffixes require either an exact candidate ID or an explicit `skill`/`技能`/`skill:` marker)
 
 **Returns**: confidence=1.0 (user's explicit choice)
 
@@ -308,10 +306,10 @@ boosted_confidence = base_confidence × (1 + preference_weight × score)
 - Thread-safe (double-checked locking)
 - Invalidated by `reload_candidates()`
 
-**Result Cache**:
-- AI Triage results cached for 1 hour
-- File-based in `.vibe/cache/`
-- Reduces LLM costs
+**Result Cache (`TriageCache`, schema v5)**:
+- Positive AI Triage results cached for `RoutingConfig.triage_cache_ttl_hours` (default 72 hours); negative no-match results capped at 6 hours
+- Cross-process JSON store at `.vibe/triage_cache.json` with L1 exact normalized keys + L2 `0o600`-salted HMAC token-Jaccard similarity (`.vibe/triage_cache.salt`)
+- Respects `RoutingConfig.use_cache` and exposes `TriageCacheStats` hit-rate metrics
 
 ## Performance
 

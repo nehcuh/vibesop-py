@@ -14,7 +14,7 @@
 ## Decisions
 
 ### D1. 统一 Query 归一化与两层跨进程 `TriageCache`（T1）
-- 复用并收敛到两处标准归一化：`vibesop.core.observability.task_id.normalize_query`（路由缓存与任务标识）与 `vibesop.core.observability.miss_counter.normalize_miss_query`（未命中统计聚合）。
+- 复用并收敛到两处标准归一化：`vibesop.core.observability.task_id.normalize_query`（路由缓存与任务标识）与 `vibesop.core.skills.miss_counter.normalize_miss_query`（未命中统计聚合）。
 - `TriageCache` 升级为 `SCHEMA_VERSION = 5`（自动驱逐旧版本条目，零人工迁移）：
   - **L1 归一化精确缓存 + 多轮独立句命中恢复**：在 `TriageCache.key_for()` 中先剥离 XML 包裹并脱敏，再做规范归一化；对仅因短长度被加 `Conversation:` 前缀且无指代/延续词（`>=3` 词法 token）的独立句，未命中时回查独立查询缓存（同时严格隔离多轮上下文查询不进入 L2 近似层）。
   - **L2 隐私保护近似缓存层**：使用每项目 `0o600` 本地盐（`.vibe/triage_cache.salt`）对词法 token 做 HMAC-SHA256 摘要（无原始 query 或明文 token 落盘），在 L1 未命中且非否定查询下计算 Jaccard 相似度（`>= 0.80`，且强制匹配 `candidates_hash` 与否定极性门控），按相似度与时间新鲜度择优返回。

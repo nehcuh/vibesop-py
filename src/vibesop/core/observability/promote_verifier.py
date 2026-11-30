@@ -33,7 +33,7 @@ would never match and the trigger side would silently no-op.
 
 Embedding side: two INDEPENDENT lines, each fail-open (修订 B 细化):
 
-- recall line: ``EmbeddingRecall._candidate_text`` semantics over the
+- recall line: canonical ``candidate_search_text`` semantics over the
   draft (id + description + intent + triggers), floor 0.25
   (``DEFAULT_MIN_SIMILARITY``);
 - index line: ``SkillIndexer._compute_profile_text`` semantics
@@ -664,16 +664,17 @@ def _embedding_recall_line(
     scope: Scope,
     pipelines: list[str],
 ) -> dict[str, Any]:
-    """Recall line: ``EmbeddingRecall._candidate_text`` semantics, floor 0.25."""
+    """Recall line: canonical ``candidate_search_text`` semantics, floor 0.25."""
     if model is None:
         return {"status": "unavailable", "floor": DEFAULT_MIN_SIMILARITY, "all_caught": None}
     candidate_dict = {
-        "id": str(frontmatter.get("id", "")),
-        "description": str(frontmatter.get("description", "")),
-        "intent": str(frontmatter.get("intent", "")),
+        "id": frontmatter.get("id"),
+        "name": frontmatter.get("name"),
+        "description": frontmatter.get("description"),
+        "intent": frontmatter.get("intent"),
         "triggers": triggers,
         "keywords": frontmatter.get("tags") or [],
-        "scenarios": [],
+        "scenarios": frontmatter.get("scenarios") or [],
     }
     try:
         profile_text = candidate_search_text(candidate_dict)

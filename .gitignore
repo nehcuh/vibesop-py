@@ -85,9 +85,12 @@ htmlcov/
 .vibe/routing_counter.json
 .vibe/miss_counter.json
 .vibe/miss_salt
-# Routing runtime caches/state (triage cache, last route, skill embeddings)
+# Routing runtime caches/state (triage cache, breaker, last route, skill embeddings)
 .vibe/triage_cache.json
 .vibe/triage_cache.lock
+.vibe/triage_cache.salt
+.vibe/triage_breaker.json
+.vibe/triage_breaker.json.lock
 .vibe/last_route.json
 .vibe/skill_embeddings.json
 .vibe/skill_embeddings.lock

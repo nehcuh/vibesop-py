@@ -278,17 +278,27 @@ def candidate_search_text(candidate: Mapping[str, Any]) -> str:
     whitespace-separated string. Shared by ``EmbeddingRecall``, ``bm25_recall``,
     ``EmbeddingMatcher``, and ``promote_verifier``.
     """
-    cid = str(candidate.get("id", "") or "")
-    name = str(candidate.get("name", "") or "")
+
+    def _clean(value: Any) -> str:
+        return str(value).strip() if value is not None else ""
+
+    cid = _clean(candidate.get("id"))
+    name = _clean(candidate.get("name"))
     parts: list[str] = [cid]
     if name and name != cid:
         parts.append(name)
-    parts.append(str(candidate.get("description", "") or ""))
-    parts.append(str(candidate.get("intent", "") or ""))
+    parts.append(_clean(candidate.get("description")))
+    parts.append(_clean(candidate.get("intent")))
     for key in ("triggers", "keywords", "scenarios"):
-        values = candidate.get(key) or []
-        if isinstance(values, (list, tuple)):
-            parts.extend(str(v) for v in values if v)
+        values = candidate.get(key)
+        if not values:
+            continue
+        if isinstance(values, str):
+            parts.append(values.strip())
+        elif isinstance(values, (list, tuple)):
+            parts.extend(_clean(v) for v in values)
+        elif isinstance(values, (set, frozenset)):
+            parts.extend(sorted(s for v in values if (s := _clean(v))))
     return " ".join(p for p in parts if p)
 
 

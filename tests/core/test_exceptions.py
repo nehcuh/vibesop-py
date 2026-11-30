@@ -18,6 +18,7 @@ from vibesop.core.exceptions import (
     SkillLoadError,
     SkillNotFoundError,
     SkillParseError,
+    VibePermissionError,
     VibeSOPError,
 )
 
@@ -110,13 +111,14 @@ class TestLLMError:
 
 
 class TestPermissionError:
-    """Tests for permission exception."""
+    """Tests for permission exception (VibePermissionError + deprecated compat alias)."""
 
     def test_permission_error(self) -> None:
-        exc = PermissionError("write", "/etc/config")
+        exc = VibePermissionError("write", "/etc/config")
         assert "Permission denied for write on /etc/config" in str(exc)
         assert exc.operation == "write"
         assert exc.resource == "/etc/config"
+        assert PermissionError is VibePermissionError
 
 
 class TestCacheError:
