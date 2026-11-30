@@ -198,7 +198,7 @@ class LLMError(VibeSOPError):
         self.provider = provider
 
 
-class PermissionError(VibeSOPError):
+class VibePermissionError(VibeSOPError):
     """Raised when there is insufficient permission for an operation."""
 
     def __init__(self, operation: str, resource: str) -> None:
@@ -214,6 +214,12 @@ class PermissionError(VibeSOPError):
         )
         self.operation = operation
         self.resource = resource
+
+
+# Deprecated compatibility alias (scheduled for removal in 9.0).
+# Intentionally omitted from __all__ so wildcard imports do not shadow
+# Python's builtin PermissionError.
+PermissionError = VibePermissionError
 
 
 class PackIntegrityError(VibeSOPError):
@@ -248,21 +254,23 @@ class SingleIntentRoutingError(VibeSOPError):
         self.query = query
 
 
-# Export all exceptions
+# Export all exceptions (never shadow Python builtins in __all__)
 __all__ = [
     "CacheError",
     "ConfigurationError",
+    "CronParseError",
     "InvalidConfigError",
     "LLMError",
+    "LoopNameError",
     "MatcherError",
     "NoMatchingSkillError",
     "PackIntegrityError",
-    "PermissionError",
     "PlanNotFoundError",
     "RoutingError",
     "SingleIntentRoutingError",
     "SkillLoadError",
     "SkillNotFoundError",
     "SkillParseError",
+    "VibePermissionError",
     "VibeSOPError",
 ]

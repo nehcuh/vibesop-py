@@ -895,3 +895,57 @@ class TestCandidateSearchTextAndCliJsonInvariants:
         assert "skill_id" in parsed
         assert "Using Agent's LLM" not in proc.stdout
         assert "Using Agent's LLM" not in proc.stderr
+
+
+class TestExceptionsAndPublicExportsInvariants:
+    """Batch 14 (T14): core/exceptions.py must export every VibeSOPError subclass
+    without shadowing Python builtins, and canonical routing/matching modules
+    must declare valid __all__ exports."""
+
+    def test_all_vibesop_exceptions_exported_and_no_builtin_shadowing(self) -> None:
+        import builtins
+
+        from vibesop.core import exceptions
+
+        exc_path = SRC_ROOT / "core" / "exceptions.py"
+        tree = ast.parse(exc_path.read_text(encoding="utf-8"), filename=str(exc_path))
+        defined_classes = {node.name for node in tree.body if isinstance(node, ast.ClassDef)}
+        exported = set(exceptions.__all__)
+
+        missing = defined_classes - exported
+        assert not missing, f"core/exceptions.py classes missing from __all__: {sorted(missing)}"
+
+        shadowed = exported & set(dir(builtins))
+        assert not shadowed, (
+            f"core/exceptions.py __all__ shadows Python builtins: {sorted(shadowed)}"
+        )
+
+        # 1-version backward-compat alias preserved for explicit imports
+        assert exceptions.PermissionError is exceptions.VibePermissionError
+
+    def test_canonical_routing_and_matching_modules_declare_valid_dunder_all(self) -> None:
+        import importlib
+
+        modules = (
+            "vibesop.core.exceptions",
+            "vibesop.core.embedding_loader",
+            "vibesop.core.matching.idf",
+            "vibesop.core.matching.similarity",
+            "vibesop.core.matching.strategies",
+            "vibesop.core.matching.tokenizers",
+            "vibesop.core.routing.candidate_manager",
+            "vibesop.core.routing.circuit_breaker",
+            "vibesop.core.routing.explicit_layer",
+            "vibesop.core.routing.lexical_recall",
+            "vibesop.core.routing.triage_cache",
+            "vibesop.core.routing.triage_recall",
+            "vibesop.core.routing.triage_service",
+        )
+        for mod_name in modules:
+            mod = importlib.import_module(mod_name)
+            exported = getattr(mod, "__all__", None)
+            assert isinstance(exported, list) and exported, (
+                f"{mod_name} must define a non-empty __all__"
+            )
+            for sym in exported:
+                assert hasattr(mod, sym), f"{mod_name}.__all__ lists missing symbol {sym!r}"

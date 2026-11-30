@@ -1069,3 +1069,6 @@ class TriageService:
         except (KeyError, TypeError, ValueError) as e:
             logger.debug("Failed to build last-good route: %s", e)
             return None
+
+
+__all__ = ["LAST_GOOD_CONFIDENCE_DECAY", "TriageService", "query_matches_triggers"]

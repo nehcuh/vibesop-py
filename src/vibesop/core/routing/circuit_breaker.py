@@ -409,3 +409,6 @@ class TriageCircuitBreaker:
             if self._latencies_ms
             else 0.0,
         }
+
+
+__all__ = ["CircuitState", "TriageCircuitBreaker"]

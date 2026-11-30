@@ -824,3 +824,6 @@ class CandidateManager:
             filtered.append(c)
 
         return filtered, deprecated_warnings
+
+
+__all__ = ["CandidateManager", "index_cache_epoch", "with_source_file"]

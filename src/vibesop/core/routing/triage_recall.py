@@ -247,3 +247,6 @@ class EmbeddingRecall:
 
 def _content_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:_HASH_LENGTH]
+
+
+__all__ = ["DEFAULT_MIN_SIMILARITY", "MODEL_NAME", "EmbeddingRecall"]
