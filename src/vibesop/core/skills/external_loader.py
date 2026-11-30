@@ -81,7 +81,9 @@ class ExternalSkillLoader:
         project_root: str | Path | None = None,
         auditor: Any | None = None,
     ):
-        self.external_paths = external_paths or self.EXTERNAL_PATHS.copy()
+        self._explicit_external_paths: list[Path] | None = (
+            list(external_paths) if external_paths is not None else None
+        )
         self._require_audit = require_audit
         self._strict_mode = strict_mode
         self._project_root = project_root or Path.cwd()
@@ -94,15 +96,29 @@ class ExternalSkillLoader:
             self._auditor = None
 
         if self._auditor is not None:
-            for path in self.external_paths:
-                try:
-                    exists = path.exists()
-                except OSError:
-                    continue
-                if exists:
-                    self._auditor.add_allowed_path(path)
+            self._register_allowed_paths(self._auditor)
 
         self._cache: dict[str, ExternalSkillMetadata] = {}
+
+    @property
+    def external_paths(self) -> list[Path]:
+        """Active external roots (tracks class-level EXTERNAL_PATHS when unpinned)."""
+        if self._explicit_external_paths is not None:
+            return self._explicit_external_paths
+        return list(type(self).EXTERNAL_PATHS)
+
+    @external_paths.setter
+    def external_paths(self, paths: list[Path]) -> None:
+        self._explicit_external_paths = list(paths)
+
+    def _register_allowed_paths(self, auditor: Any) -> None:
+        for path in self.external_paths:
+            try:
+                exists = path.exists()
+            except OSError:
+                continue
+            if exists:
+                auditor.add_allowed_path(path)
 
     @classmethod
     def set_default_auditor_factory(cls, factory: Any) -> None:
@@ -118,13 +134,7 @@ class ExternalSkillLoader:
                 strict_mode=self._strict_mode,
                 project_root=self._project_root,
             )
-            for path in self.external_paths:
-                try:
-                    exists = path.exists()
-                except OSError:
-                    continue
-                if exists:
-                    self._auditor.add_allowed_path(path)
+            self._register_allowed_paths(self._auditor)
         except ImportError:
             pass
         return self._auditor
@@ -138,6 +148,8 @@ class ExternalSkillLoader:
             return self._cache
 
         skills = {}
+        if self._auditor is not None:
+            self._register_allowed_paths(self._auditor)
 
         # Discover from each external path
         for search_path in self.external_paths:
@@ -322,23 +334,23 @@ class ExternalSkillLoader:
     def _get_pack_version(self, pack_path: Path, _pack_name: str) -> str | None:
         # Check for pack manifest
         manifest_file = pack_path / "pack.json"
-        if manifest_file.exists():
-            try:
+        try:
+            if manifest_file.exists():
                 with manifest_file.open(encoding="utf-8") as f:
                     manifest = json.load(f)
                 return manifest.get("version")
-            except (OSError, json.JSONDecodeError):
-                pass
+        except (OSError, json.JSONDecodeError):
+            pass
 
         # Check for package.json
         pkg_file = pack_path / "package.json"
-        if pkg_file.exists():
-            try:
+        try:
+            if pkg_file.exists():
                 with pkg_file.open(encoding="utf-8") as f:
                     pkg = json.load(f)
                 return pkg.get("version")
-            except (OSError, json.JSONDecodeError):
-                pass
+        except (OSError, json.JSONDecodeError):
+            pass
 
         return None
 
@@ -372,20 +384,21 @@ class ExternalSkillLoader:
             while current != search_path and search_path in current.parents:
                 for manifest_name in ("pack.json", "package.json"):
                     manifest_path = current / manifest_name
-                    if manifest_path.exists():
-                        try:
-                            with manifest_path.open(encoding="utf-8") as f:
-                                data = json.load(f)
-                            repo = data.get("repository")
-                            repo_url = repo.get("url") if isinstance(repo, dict) else repo
-                            homepage = data.get("homepage")
-                            for trusted_name, trusted_url in self.TRUSTED_PACKS.items():
-                                if repo_url and trusted_url in repo_url:
-                                    return trusted_name
-                                if homepage and trusted_url in homepage:
-                                    return trusted_name
-                        except (OSError, json.JSONDecodeError):
-                            pass
+                    try:
+                        if not manifest_path.exists():
+                            continue
+                        with manifest_path.open(encoding="utf-8") as f:
+                            data = json.load(f)
+                        repo = data.get("repository")
+                        repo_url = repo.get("url") if isinstance(repo, dict) else repo
+                        homepage = data.get("homepage")
+                        for trusted_name, trusted_url in self.TRUSTED_PACKS.items():
+                            if repo_url and trusted_url in repo_url:
+                                return trusted_name
+                            if homepage and trusted_url in homepage:
+                                return trusted_name
+                    except (OSError, json.JSONDecodeError):
+                        pass
                 current = current.parent
 
             # Fallback: a trusted repo name may be used as the top-level install
@@ -415,7 +428,11 @@ class ExternalSkillLoader:
             pack_path = None
             for search_path in self.external_paths:
                 potential_path = search_path / pack_name
-                if potential_path.exists():
+                try:
+                    exists = potential_path.exists()
+                except OSError:
+                    continue
+                if exists:
                     pack_path = potential_path
                     break
 

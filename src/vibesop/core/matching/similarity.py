@@ -334,16 +334,25 @@ def cosine_similarity(
         return calc.calculate_single(vec1, vec2)
 
 
-def cosine_similarity_vectors(a: Sequence[float], b: Sequence[float]) -> float:
-    """Canonical pure-Python cosine similarity for dense float sequences.
+def cosine_similarity_vectors(
+    a: Sequence[float] | np.ndarray, b: Sequence[float] | np.ndarray
+) -> float:
+    """Canonical cosine similarity for dense float sequences or 1-D numpy arrays.
 
-    Avoids numpy conversion overhead on hot routing/recall paths while keeping
-    identical zero-norm stability (``+ 1e-10``).
+    Returns a plain Python ``float`` with zero-vector guard (returns ``0.0``).
     """
-    dot = sum(x * y for x, y in zip(a, b, strict=True))
-    norm_a = sum(x * x for x in a) ** 0.5
-    norm_b = sum(x * x for x in b) ** 0.5
-    return dot / (norm_a * norm_b + 1e-10)
+    if isinstance(a, np.ndarray) and isinstance(b, np.ndarray):
+        na = float(np.linalg.norm(a))
+        nb = float(np.linalg.norm(b))
+        if na == 0.0 or nb == 0.0:
+            return 0.0
+        return float(np.dot(a, b) / (na * nb))
+    dot = float(sum(float(x) * float(y) for x, y in zip(a, b, strict=True)))
+    norm_a = float(sum(float(x) * float(x) for x in a)) ** 0.5
+    norm_b = float(sum(float(x) * float(x) for x in b)) ** 0.5
+    if norm_a == 0.0 or norm_b == 0.0:
+        return 0.0
+    return float(dot / (norm_a * norm_b))
 
 
 # Convenience exports

@@ -6,6 +6,7 @@ and external skill packs (superpowers, gstack, etc.).
 """
 
 import logging
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -88,11 +89,17 @@ def _safe_rglob(root: Path, pattern: str) -> list[Path]:
 
 
 def _normalize_path_key(path: Path) -> Path:
-    """Resolve *path* when accessible, falling back to the unresolved Path."""
+    """Expand ``~`` and resolve *path*, falling back to lexical abspath on OSError."""
+    expanded = path.expanduser()
     try:
-        return path.resolve()
+        return expanded.resolve()
     except OSError:
-        return path
+        return Path(os.path.abspath(expanded))  # noqa: PTH100
+
+
+def _normalize_path_lexical(path: Path) -> Path:
+    """Expand ``~`` and normalize *path* without following symlinks."""
+    return Path(os.path.abspath(path.expanduser()))  # noqa: PTH100
 
 
 def discovery_input_files(search_paths: Sequence[str | Path]) -> list[Path]:
@@ -206,7 +213,11 @@ class SkillLoader:
             paths.append(self.project_root / "core" / "skills")
         else:
             wheel = bundled_path("builtin_skills")
-            if wheel.is_dir():
+            try:
+                is_wheel_dir = wheel.is_dir()
+            except OSError:
+                is_wheel_dir = False
+            if is_wheel_dir:
                 paths.append(wheel)
         return paths
 
@@ -236,18 +247,35 @@ class SkillLoader:
         return discovery_input_files(self.discovery_search_paths())
 
     def _external_managed_roots(self) -> list[Path]:
-        """Normalized external roots that must go through ExternalSkillLoader audit."""
-        if not (self._enable_external and self._external_loader is not None):
-            return []
-        return [_normalize_path_key(p) for p in self._external_loader.external_paths]
+        """Normalized external roots that must go through ExternalSkillLoader audit.
+
+        Enforced whenever ``require_audit`` is enabled (even if ``enable_external``
+        is False) or ``_external_loader`` is active, so external roots cannot be
+        loaded unaudited via direct ``search_paths``, ancestor roots, or symlinks.
+        """
+        raw_roots: list[Path] = []
+        if self._external_loader is not None:
+            raw_roots.extend(self._external_loader.external_paths)
+        elif self._require_audit:
+            raw_roots.extend(ExternalSkillLoader.EXTERNAL_PATHS)
+        roots: list[Path] = []
+        seen: set[Path] = set()
+        for p in raw_roots:
+            for norm in (_normalize_path_lexical(p), _normalize_path_key(p)):
+                if norm not in seen:
+                    seen.add(norm)
+                    roots.append(norm)
+        return roots
 
     @staticmethod
-    def _is_under_external_roots(search_path: Path, external_roots: list[Path]) -> bool:
+    def _is_under_external_roots(path: Path, external_roots: list[Path]) -> bool:
         if not external_roots:
             return False
-        normalized = _normalize_path_key(search_path)
+        candidates = (_normalize_path_lexical(path), _normalize_path_key(path))
         return any(
-            normalized == ext_root or ext_root in normalized.parents for ext_root in external_roots
+            cand == ext_root or ext_root in cand.parents
+            for cand in candidates
+            for ext_root in external_roots
         )
 
     def discover_all(self, force_reload: bool = False) -> dict[str, LoadedSkill]:
@@ -258,20 +286,27 @@ class SkillLoader:
         self._skill_cache = {}
         external_roots = self._external_managed_roots()
 
-        # Load project-local skills (external-managed roots are loaded exclusively
-        # through _load_external_skills below so security auditing cannot be bypassed).
+        # Load project-local skills (external-managed roots, ancestor traversals
+        # into them, and symlinks resolving into them are excluded here so
+        # security auditing in _load_external_skills cannot be bypassed).
         for search_path in self._search_paths:
             if self._is_under_external_roots(search_path, external_roots):
                 continue
 
             # Search for markdown files
             for md_file in _safe_rglob(search_path, "*.md"):
+                if self._is_under_external_roots(md_file, external_roots):
+                    continue
                 self._load_markdown_skill(md_file)
 
             # Search for YAML files
             for yaml_file in _safe_rglob(search_path, "*.yaml"):
+                if self._is_under_external_roots(yaml_file, external_roots):
+                    continue
                 self._load_yaml_skill(yaml_file)
             for yaml_file in _safe_rglob(search_path, "*.yml"):
+                if self._is_under_external_roots(yaml_file, external_roots):
+                    continue
                 self._load_yaml_skill(yaml_file)
 
         # Load external skills from packs (superpowers, gstack, etc.)
@@ -359,16 +394,16 @@ class SkillLoader:
         content = ""
         if ext_metadata.install_path:
             skill_file = ext_metadata.install_path / "SKILL.md"
-            if skill_file.exists():
-                try:
+            try:
+                if skill_file.exists():
                     content = skill_file.read_text(encoding="utf-8")
                     # Parse to extract just the content (after frontmatter)
                     if content.startswith("---"):
                         parts = content.split("---", 2)
                         if len(parts) >= 3:
                             content = parts[2].strip()
-                except (OSError, UnicodeDecodeError):
-                    pass
+            except (OSError, UnicodeDecodeError):
+                pass
 
         return LoadedSkill(
             metadata=metadata,
@@ -391,9 +426,10 @@ class SkillLoader:
         if skill is None:
             return ""
 
-        if skill.source_file and skill.source_file.exists():
+        if skill.source_file:
             try:
-                return skill.source_file.read_text(encoding="utf-8")
+                if skill.source_file.exists():
+                    return skill.source_file.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError):
                 pass
 

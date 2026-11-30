@@ -275,16 +275,28 @@ class TestRouterConfigAndLLMWiringInvariants:
 
     def test_routing_config_setter_propagates_to_all_subcomponents(self, tmp_path: Path) -> None:
         from vibesop.core.config import RoutingConfig
+        from vibesop.core.models import RoutingLayer
         from vibesop.core.routing.unified import UnifiedRouter
 
         router = UnifiedRouter(project_root=tmp_path)
         updated = router.routing_config.model_copy(
-            update={"min_confidence": 0.12, "degradation_auto_threshold": 0.77, "use_cache": False}
+            update={
+                "min_confidence": 0.12,
+                "degradation_auto_threshold": 0.77,
+                "use_cache": False,
+                "enable_embedding": True,
+                "ai_triage_circuit_breaker_failure_threshold": 7,
+                "ai_triage_circuit_breaker_cooldown_seconds": 120,
+            }
         )
         assert isinstance(updated, RoutingConfig)
         router.routing_config = updated
 
         assert router._triage_service.config.min_confidence == 0.12
+        assert router._triage_service._circuit_breaker.failure_threshold == 7
+        assert router._triage_service._circuit_breaker.cooldown_seconds == 120
+        assert router._embedding_enabled is True
+        assert any(layer == RoutingLayer.EMBEDDING for layer, _ in router._matchers)
         assert router._matcher_pipeline._config.min_confidence == 0.12
         assert router._optimization_service._config.min_confidence == 0.12
         assert router._degradation_manager._auto_threshold == 0.77
@@ -294,11 +306,14 @@ class TestRouterConfigAndLLMWiringInvariants:
                 assert m_cfg.min_confidence == 0.12
                 assert m_cfg.use_cache is False
 
-    def test_resolve_llm_invokes_llm_factory_and_reaches_orchestrator(self, tmp_path: Path) -> None:
+    def test_resolve_llm_invokes_llm_factory_and_respects_triage_env_disable(
+        self, tmp_path: Path, monkeypatch: Any
+    ) -> None:
         from unittest.mock import MagicMock
 
         from vibesop.core.routing.unified import UnifiedRouter
 
+        monkeypatch.setenv("VIBE_AI_TRIAGE_ENABLED", "0")
         fake_llm = MagicMock()
         fake_llm.configured.return_value = True
         router = UnifiedRouter(project_root=tmp_path)
@@ -307,10 +322,55 @@ class TestRouterConfigAndLLMWiringInvariants:
         resolved = router.resolve_llm()
         assert resolved is not None
         assert router._init_decomposer_llm() is resolved
+        # Calling resolve_llm() for orchestration/decomposition must NOT bypass
+        # VIBE_AI_TRIAGE_ENABLED=0 on TriageService.
+        assert router._triage_service._llm is None
+        assert router._triage_service.try_ai_triage("help me debug", []) is None
 
-        orch_src = (SRC_ROOT / "core" / "routing" / "orchestrator.py").read_text(encoding="utf-8")
-        assert "resolve_llm" in orch_src
-        assert orch_src.count("ClassifierAgent(") == 1
+        # AST-verify Orchestrator resolves LLM via resolve_llm (direct call or
+        # getattr(..., "resolve_llm", ...)) and instantiates ClassifierAgent once
+        # (never reading self._router._llm directly).
+        orch_path = SRC_ROOT / "core" / "routing" / "orchestrator.py"
+        orch_tree = ast.parse(orch_path.read_text(encoding="utf-8"), filename=str(orch_path))
+        resolve_refs = [
+            n
+            for n in ast.walk(orch_tree)
+            if isinstance(n, ast.Call)
+            and (
+                (isinstance(n.func, ast.Attribute) and n.func.attr == "resolve_llm")
+                or (
+                    isinstance(n.func, ast.Name)
+                    and n.func.id == "getattr"
+                    and len(n.args) >= 2
+                    and isinstance(n.args[1], ast.Constant)
+                    and n.args[1].value == "resolve_llm"
+                )
+            )
+        ]
+        classifier_calls = [
+            n
+            for n in ast.walk(orch_tree)
+            if isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Name)
+            and n.func.id == "ClassifierAgent"
+        ]
+        direct_llm_reads = [
+            n.lineno
+            for n in ast.walk(orch_tree)
+            if isinstance(n, ast.Attribute)
+            and n.attr == "_llm"
+            and isinstance(n.value, ast.Attribute)
+            and n.value.attr == "_router"
+        ]
+        assert len(resolve_refs) >= 1
+        assert len(classifier_calls) == 1
+        assert not direct_llm_reads, f"Orchestrator reads _router._llm at lines {direct_llm_reads}"
+
+        # Swapping llm_factory clears cached LLM from the previous factory.
+        fake_llm2 = MagicMock()
+        fake_llm2.configured.return_value = True
+        router.set_llm_factory(lambda: fake_llm2)
+        assert router.resolve_llm() is not resolved
 
     def test_quality_boost_respects_enable_quality_boost_false(self) -> None:
         from unittest.mock import MagicMock
@@ -350,33 +410,37 @@ class TestEmbeddingSingletonAndCosineSingleSource:
                 continue
             tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
             for node in ast.walk(tree):
-                if isinstance(node, ast.FunctionDef) and "cosine_similarity" in node.name:
+                if isinstance(node, ast.FunctionDef) and (
+                    "cosine_similarity" in node.name or node.name in {"_cosine", "cosine"}
+                ):
                     offenders.append(f"{py_file.relative_to(SRC_ROOT)}:{node.lineno}:{node.name}")
-        assert not offenders, f"Duplicate cosine_similarity definitions found: {offenders}"
+        assert not offenders, f"Duplicate cosine definitions found: {offenders}"
 
     def test_all_sentence_transformer_call_sites_use_cached_singleton(self) -> None:
-        sites = (
-            "core/routing/_layers.py",
-            "core/routing/triage_recall.py",
-            "core/matching/strategies.py",
-            "core/skills/indexer.py",
-            "core/instinct/learner.py",
-            "core/observability/promote_verifier.py",
-        )
-        for rel in sites:
-            imports = _imported_from(SRC_ROOT / rel)
-            assert (
+        loader_file = (SRC_ROOT / "core" / "embedding_loader.py").resolve()
+        direct_offenders: list[str] = []
+        for py_file in sorted(SRC_ROOT.rglob("*.py")):
+            if py_file.resolve() == loader_file:
+                continue
+            imports = _imported_from(py_file)
+            if ("sentence_transformers", "SentenceTransformer") in imports or (
                 "vibesop.core.embedding_loader",
-                "get_cached_sentence_transformer",
-            ) in imports, f"{rel} must use get_cached_sentence_transformer"
+                "load_sentence_transformer",
+            ) in imports:
+                direct_offenders.append(str(py_file.relative_to(SRC_ROOT)))
+        assert not direct_offenders, (
+            f"All SentenceTransformer loads must go through get_cached_sentence_transformer, "
+            f"found direct imports in: {direct_offenders}"
+        )
 
-    def test_get_cached_sentence_transformer_returns_process_singleton(
+    def test_get_cached_sentence_transformer_returns_process_singleton_and_preserves_monkeypatch(
         self, monkeypatch: Any
     ) -> None:
         import sys
         from types import SimpleNamespace
         from unittest.mock import MagicMock
 
+        from vibesop.core import embedding_loader
         from vibesop.core.embedding_loader import (
             clear_sentence_transformer_cache,
             get_cached_sentence_transformer,
@@ -388,11 +452,23 @@ class TestEmbeddingSingletonAndCosineSingleSource:
             sys.modules, "sentence_transformers", SimpleNamespace(SentenceTransformer=st_mock)
         )
         clear_sentence_transformer_cache()
-        m1 = get_cached_sentence_transformer("test-model")
-        m2 = get_cached_sentence_transformer("test-model")
-        assert m1 is sentinel
-        assert m2 is sentinel
-        assert st_mock.call_count == 1
+        try:
+            m1 = get_cached_sentence_transformer("test-model")
+            m2 = get_cached_sentence_transformer("test-model")
+            assert m1 is sentinel
+            assert m2 is sentinel
+            assert st_mock.call_count == 1
+
+            # Monkeypatching load_sentence_transformer must work even when
+            # sentence_transformers is absent/None in sys.modules.
+            monkeypatch.setitem(sys.modules, "sentence_transformers", None)
+            patched_sentinel = object()
+            monkeypatch.setattr(
+                embedding_loader, "load_sentence_transformer", lambda _name: patched_sentinel
+            )
+            assert get_cached_sentence_transformer("test-model") is patched_sentinel
+        finally:
+            clear_sentence_transformer_cache()
 
 
 class TestCandidateDiscoveryAndSafetyInvariants:
@@ -415,29 +491,37 @@ class TestCandidateDiscoveryAndSafetyInvariants:
             node.lineno
             for node in ast.walk(save_fn)
             if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "write_text"
+            and (
+                (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr in {"write_text", "write_bytes", "write"}
+                )
+                or (isinstance(node.func, ast.Name) and node.func.id == "open")
+            )
         ]
         assert not raw_write_calls, (
             f"_save_to_disk_cache must use vibesop.utils.atomic_writer, "
-            f"found raw .write_text() at lines {raw_write_calls}"
+            f"found non-atomic write at lines {raw_write_calls}"
         )
+        atomic_imports = [
+            node
+            for node in ast.walk(save_fn)
+            if isinstance(node, ast.ImportFrom) and node.module == "vibesop.utils.atomic_writer"
+        ]
+        assert atomic_imports, "_save_to_disk_cache must import from vibesop.utils.atomic_writer"
 
-    def test_candidate_build_search_paths_does_not_hardcode_external_roots(self) -> None:
-        cm_path = SRC_ROOT / "core" / "routing" / "candidate_manager.py"
-        tree = ast.parse(cm_path.read_text(encoding="utf-8"), filename=str(cm_path))
-        build_fn = next(
-            (
-                node
-                for node in ast.walk(tree)
-                if isinstance(node, ast.FunctionDef) and node.name == "_build_search_paths"
-            ),
-            None,
-        )
-        assert build_fn is not None
-        src_segment = ast.get_source_segment(cm_path.read_text(encoding="utf-8"), build_fn) or ""
-        assert '".claude"' not in src_segment, (
-            "_build_search_paths must not bypass ExternalSkillLoader by adding ~/.claude/skills"
+    def test_candidate_build_search_paths_does_not_include_external_roots(
+        self, tmp_path: Path
+    ) -> None:
+        from vibesop.core.routing.candidate_manager import CandidateManager
+        from vibesop.core.skills.external_loader import ExternalSkillLoader
+
+        mgr = CandidateManager(tmp_path)
+        local_roots = {p.resolve() for p in mgr._build_search_paths()}
+        ext_roots = {p.resolve() for p in ExternalSkillLoader.EXTERNAL_PATHS}
+        overlap = local_roots & ext_roots
+        assert not overlap, (
+            f"_build_search_paths must not bypass ExternalSkillLoader with external roots: {overlap}"
         )
 
     def test_no_circular_import_on_cli_or_orchestration_entrypoint(self) -> None:

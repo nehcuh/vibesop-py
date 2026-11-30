@@ -1449,6 +1449,39 @@ class UnifiedRouter(
         self._matcher_pipeline._config = value
         self._optimization_service._config = value
         self._degradation_manager.update_config(value)
+        self._embedding_enabled = value.enable_embedding
+        has_embedding_matcher = any(layer == RoutingLayer.EMBEDDING for layer, _ in self._matchers)
+        if value.enable_embedding and not has_embedding_matcher:
+            from vibesop.core.matching import MatcherConfig
+            from vibesop.core.matching.lazy_matcher import LazyEmbeddingMatcher
+
+            emb_cfg = MatcherConfig(
+                min_confidence=value.min_confidence,
+                use_cache=value.use_cache,
+                keyword_coverage_ref=value.keyword_coverage_ref,
+                keyword_anchor_idf_min=value.keyword_anchor_idf_min,
+                keyword_anchor_cap=value.keyword_anchor_cap,
+                keyword_multi_anchor_min=value.keyword_multi_anchor_min,
+                keyword_multi_anchor_cov_floor=value.keyword_multi_anchor_cov_floor,
+                keyword_name_idf_min=value.keyword_name_idf_min,
+                tfidf_anchor_gate_enabled=value.tfidf_anchor_gate_enabled,
+            )
+            # Insert before LEVENSHTEIN to preserve canonical layer order.
+            insert_idx = next(
+                (
+                    idx
+                    for idx, (layer, _) in enumerate(self._matchers)
+                    if layer == RoutingLayer.LEVENSHTEIN
+                ),
+                len(self._matchers),
+            )
+            self._matchers.insert(
+                insert_idx, (RoutingLayer.EMBEDDING, LazyEmbeddingMatcher(emb_cfg))
+            )
+        elif not value.enable_embedding and has_embedding_matcher:
+            self._matchers[:] = [
+                (layer, m) for layer, m in self._matchers if layer != RoutingLayer.EMBEDDING
+            ]
         for _layer, matcher in self._matchers:
             m_cfg = getattr(matcher, "_config", None)
             if m_cfg is not None:
@@ -1461,31 +1494,57 @@ class UnifiedRouter(
                 m_cfg.keyword_multi_anchor_cov_floor = value.keyword_multi_anchor_cov_floor
                 m_cfg.keyword_name_idf_min = value.keyword_name_idf_min
                 m_cfg.tfidf_anchor_gate_enabled = value.tfidf_anchor_gate_enabled
+            cache = getattr(matcher, "_cache", None)
+            if isinstance(cache, dict):
+                cache.clear()
+        self._matchers_warmed = False
 
     def resolve_llm(self) -> Any | None:
         """Canonical LLM client resolver shared by triage, orchestrator, and decomposer.
 
         Tries in order:
         1. Explicitly injected ``self._llm`` (via ``set_llm()``)
-        2. ``TriageService``'s cached LLM
-        3. ``self._llm_factory`` (lazily created, span-wrapped, and cached)
+        2. ``TriageService``'s cached LLM (span-wrapped and synced to ``self._llm``)
+        3. ``self._llm_factory`` (thread-safe lazy creation, span-wrapped, and cached)
         """
         if self._llm is not None:
             return self._llm
-        triage_llm = getattr(self._triage_service, "_llm", None)
-        if triage_llm is not None:
-            return triage_llm
-        if callable(self._llm_factory):
-            try:
-                provider = self._llm_factory()
-                if provider is not None and provider.configured():
-                    wrapped = _maybe_wrap_for_spans(provider)
-                    self._llm = wrapped
-                    self._triage_service._llm = wrapped
-                    return wrapped
-            except Exception as e:
-                logger.warning("Failed to invoke LLM factory: %s", e)
-        return None
+        lock = getattr(self, "_llm_resolve_lock", None)
+        if lock is None:
+            import threading
+
+            lock = threading.Lock()
+            self._llm_resolve_lock = lock
+        with lock:
+            if self._llm is not None:
+                return self._llm
+            triage_llm = getattr(self._triage_service, "_llm", None)
+            if triage_llm is not None:
+                wrapped = _maybe_wrap_for_spans(triage_llm)
+                self._llm = wrapped
+                self._triage_service._llm = wrapped
+                return wrapped
+            if callable(self._llm_factory):
+                try:
+                    provider = self._llm_factory()
+                    if provider is not None and provider.configured():
+                        wrapped = _maybe_wrap_for_spans(provider)
+                        self._llm = wrapped
+                        # Only mirror to TriageService when triage is not env-disabled
+                        # so calling resolve_llm() for orchestration/decomposition never
+                        # bypasses VIBE_AI_TRIAGE_ENABLED=0/false/no.
+                        import os
+
+                        if os.getenv("VIBE_AI_TRIAGE_ENABLED", "").lower() not in (
+                            "0",
+                            "false",
+                            "no",
+                        ):
+                            self._triage_service._llm = wrapped
+                        return wrapped
+                except Exception as e:
+                    logger.warning("Failed to invoke LLM factory: %s", e)
+            return None
 
     @property
     def triage_service(self) -> TriageService:
@@ -1584,6 +1643,9 @@ class UnifiedRouter(
         """
         self._llm_factory = factory
         self._triage_service._llm_factory = factory
+        # Drop any previously factory-resolved LLM so the new factory takes effect.
+        self._llm = None
+        self._triage_service._llm = None
 
     def get_skill_loader(self) -> Any:
         """Return the skill loader used for discovering and loading skills.

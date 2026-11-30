@@ -38,6 +38,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from vibesop.core.matching.similarity import cosine_similarity_vectors as _cosine
 from vibesop.core.observability._span_fields import span_timestamp
 from vibesop.core.observability.embedding import EmbeddingCache, get_embedding_cache
 
@@ -163,15 +164,6 @@ class _UnionFind:
         self.parent[rb] = ra
         if self.rank[ra] == self.rank[rb]:
             self.rank[ra] += 1
-
-
-def _cosine(a: np.ndarray, b: np.ndarray) -> float:
-    """Cosine similarity with zero-vector guard (returns 0.0)."""
-    na = float(np.linalg.norm(a))
-    nb = float(np.linalg.norm(b))
-    if na == 0.0 or nb == 0.0:
-        return 0.0
-    return float(np.dot(a, b) / (na * nb))
 
 
 def cluster_queries(

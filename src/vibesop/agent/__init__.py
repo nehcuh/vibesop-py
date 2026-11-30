@@ -112,7 +112,7 @@ class AgentRouter:
                 once, not twice.
         """
         # If AI triage is requested and LLM is available, temporarily enable it
-        if enable_ai_triage and self._router.llm is not None:
+        if enable_ai_triage and self._router.resolve_llm() is not None:
             # Store original configs
             original_router_config = self._router.routing_config
             original_triage_config = self._router.triage_service.config
@@ -143,7 +143,7 @@ class AgentRouter:
         from vibesop.core.sessions import SessionContext
 
         # Enable AI triage temporarily if requested and LLM is available
-        if enable_ai_triage and self._router.llm is not None:
+        if enable_ai_triage and self._router.resolve_llm() is not None:
             original_router_config = self._router.routing_config
             original_triage_config = self._router.triage_service.config
             try:
@@ -196,7 +196,9 @@ class AgentRouter:
         detector = MultiIntentDetector()
 
         # Check if should decompose
-        should_decompose = detector.should_decompose(query, single_result)
+        should_decompose = detector.should_decompose(
+            query, single_result, llm_client=self._router.resolve_llm()
+        )
 
         return {
             "is_multi_intent": should_decompose,

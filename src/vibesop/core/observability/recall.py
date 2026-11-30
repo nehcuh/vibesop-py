@@ -22,8 +22,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
+from vibesop.core.matching.similarity import cosine_similarity_vectors as _cosine
 from vibesop.core.observability._span_fields import span_timestamp
-from vibesop.core.observability.clustering import _cosine
 from vibesop.core.observability.embedding import EmbeddingCache, get_embedding_cache
 from vibesop.core.observability.span_utils import span_skill_id
 

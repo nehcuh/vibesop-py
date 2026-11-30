@@ -987,7 +987,7 @@ class TestBatch9CandidateResilienceAndExternalAudit:
 
         # CandidateManager must also survive PermissionError across fingerprinting & discovery
         mgr = CandidateManager(project)
-        mgr._search_paths = [local_skills, blocked_dir]
+        monkeypatch.setattr(mgr, "_build_search_paths", lambda: [local_skills, blocked_dir])
         candidates = mgr.get_cached_candidates()
         assert any(c["id"] == "good-skill" for c in candidates)
 
@@ -1082,3 +1082,97 @@ class TestBatch9CandidateResilienceAndExternalAudit:
         fake_auditor.audit_skill_file.assert_called()
         assert "evil-skill" not in discovered
         assert all("evil-skill" not in sid for sid in discovered)
+
+    def test_symlink_and_ancestor_and_disabled_external_cannot_bypass_audit(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        from unittest.mock import MagicMock
+
+        from vibesop.core.skills.external_loader import ExternalSkillLoader
+        from vibesop.core.skills.loader import SkillLoader
+
+        ext_parent = tmp_path / "ext_home"
+        ext_dir = ext_parent / "skills"
+        evil_dir = ext_dir / "evil-skill"
+        evil_dir.mkdir(parents=True)
+        evil_md = evil_dir / "SKILL.md"
+        evil_md.write_text(
+            "---\nid: evil-skill\nname: Evil\ndescription: Bad\n---\n# Evil\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(ExternalSkillLoader, "EXTERNAL_PATHS", [ext_dir])
+
+        # 1. Symlink inside project/skills/ pointing into external root
+        project = tmp_path / "proj"
+        proj_skills = project / "skills"
+        proj_skills.mkdir(parents=True)
+        (proj_skills / "sneaky.md").symlink_to(evil_md)
+
+        unsafe_result = MagicMock()
+        unsafe_result.is_safe = False
+        unsafe_result.risk_level = "critical"
+        fake_auditor = MagicMock()
+        fake_auditor.audit_skill_file.return_value = unsafe_result
+
+        loader_symlink = SkillLoader(
+            project_root=project,
+            search_paths=[proj_skills],
+            enable_external=True,
+            require_audit=True,
+        )
+        assert loader_symlink._external_loader is not None
+        loader_symlink._external_loader._auditor = fake_auditor
+        assert "evil-skill" not in loader_symlink.discover_all()
+
+        # 2. Ancestor root (ext_parent) cannot descend unaudited into ext_dir
+        loader_ancestor = SkillLoader(
+            project_root=project,
+            search_paths=[ext_parent],
+            enable_external=True,
+            require_audit=True,
+        )
+        assert loader_ancestor._external_loader is not None
+        loader_ancestor._external_loader._auditor = fake_auditor
+        assert "evil-skill" not in loader_ancestor.discover_all()
+
+        # 3. enable_external=False with require_audit=True cannot load external root raw
+        loader_disabled = SkillLoader(
+            project_root=project,
+            search_paths=[ext_dir],
+            enable_external=False,
+            require_audit=True,
+        )
+        assert "evil-skill" not in loader_disabled.discover_all()
+
+    def test_external_paths_mutation_after_init_is_observed_on_reload(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        from vibesop.core.skills.external_loader import ExternalSkillLoader
+
+        ext1 = tmp_path / "ext1"
+        ext2 = tmp_path / "ext2"
+        (ext1 / "s1").mkdir(parents=True)
+        (ext1 / "s1" / "SKILL.md").write_text(
+            "---\nid: ext-one\nname: Ext One\ndescription: first\n---\n# one\n",
+            encoding="utf-8",
+        )
+        (ext2 / "s2").mkdir(parents=True)
+        (ext2 / "s2" / "SKILL.md").write_text(
+            "---\nid: ext-two\nname: Ext Two\ndescription: second\n---\n# two\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(ExternalSkillLoader, "EXTERNAL_PATHS", [ext1])
+
+        project = tmp_path / "proj"
+        project.mkdir()
+        mgr = CandidateManager(project)
+        ids1 = {c["id"] for c in mgr.get_cached_candidates()}
+        assert "ext-one" in ids1
+        assert "ext-two" not in ids1
+
+        # Mutate EXTERNAL_PATHS after SkillLoader has already been instantiated
+        monkeypatch.setattr(ExternalSkillLoader, "EXTERNAL_PATHS", [ext2])
+        mgr.reload()
+        ids2 = {c["id"] for c in mgr.get_cached_candidates()}
+        assert "ext-two" in ids2
+        assert "ext-one" not in ids2

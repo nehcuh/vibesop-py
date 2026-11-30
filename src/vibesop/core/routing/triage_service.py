@@ -199,6 +199,19 @@ class TriageService:
     @config.setter
     def config(self, value: RoutingConfig) -> None:
         self._config = value
+        # Keep the circuit breaker thresholds aligned with updated RoutingConfig.
+        self._circuit_breaker.enabled = bool(
+            getattr(value, "ai_triage_circuit_breaker_enabled", True)
+        )
+        self._circuit_breaker.failure_threshold = int(
+            getattr(value, "ai_triage_circuit_breaker_failure_threshold", 3)
+        )
+        self._circuit_breaker.latency_threshold_ms = float(
+            getattr(value, "ai_triage_circuit_breaker_latency_threshold_ms", 500.0)
+        )
+        self._circuit_breaker.cooldown_seconds = int(
+            getattr(value, "ai_triage_circuit_breaker_cooldown_seconds", 60)
+        )
 
     @property
     def cache_stats(self) -> dict[str, Any] | None:
@@ -339,6 +352,8 @@ class TriageService:
         # stale-only entry) falls through to here and short-circuits exactly
         # as before — no last-good fallback, since a deliberately LLM-less
         # layer should not extend decayed stale results either.
+        if os.getenv("VIBE_AI_TRIAGE_ENABLED", "").lower() in ("0", "false", "no"):
+            return None
         if self._llm is None:
             self._llm = self.init_llm_client()
 
@@ -898,7 +913,9 @@ class TriageService:
                 allow_similar=allow_similar,
                 record_miss=record_miss,
             )
-        except TypeError:
+        except TypeError as exc:
+            if "unexpected keyword argument" not in str(exc):
+                raise
             return self._triage_cache.lookup(query, candidates, ttl_hours)
 
     def _cache_store(
@@ -913,7 +930,9 @@ class TriageService:
         assert self._triage_cache is not None
         try:
             self._triage_cache.store(query, candidates, route, index_similar=index_similar)
-        except TypeError:
+        except TypeError as exc:
+            if "unexpected keyword argument" not in str(exc):
+                raise
             self._triage_cache.store(query, candidates, route)
 
     def _store_negative(self, query: str, candidates: list[dict[str, Any]]) -> None:

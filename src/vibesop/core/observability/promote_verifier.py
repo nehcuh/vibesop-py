@@ -82,6 +82,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
+from vibesop.core.matching.similarity import cosine_similarity_vectors
 from vibesop.core.observability.skill_promote import (
     ClusterCandidate,
     _has_agent_prompt_prefix,
@@ -92,7 +93,6 @@ from vibesop.core.routing.triage_recall import (
     DEFAULT_MIN_SIMILARITY,
     MODEL_NAME,
     EmbeddingRecall,
-    _cosine_similarity,
 )
 from vibesop.core.routing.triage_service import query_matches_triggers
 
@@ -684,7 +684,7 @@ def _embedding_recall_line(
         # (错长/参差向量, zip strict / cosine 抛错) 只降级本线, 不得穿出
         # verify_draft.
         for q, vec in zip(denominator, query_vecs, strict=True):
-            sim = _cosine_similarity(vec, profile_vec)
+            sim = cosine_similarity_vectors(vec, profile_vec)
             results.append(
                 {
                     **_redact_query(q, scope),
@@ -753,12 +753,12 @@ def _embedding_index_line(
         # pi-1/claude-8 收敛: 同 recall 线 —— 打分/ margin 循环整体在
         # try 内, 毒模型只降级本线.
         for q, vec in zip(denominator, query_vecs, strict=True):
-            sim = _cosine_similarity(vec, profile_vec)
+            sim = cosine_similarity_vectors(vec, profile_vec)
             best_existing_sim = 0.0
             best_existing_id: str | None = None
             for sid, emb in catalog.items():
                 try:
-                    existing_sim = _cosine_similarity(vec, emb)
+                    existing_sim = cosine_similarity_vectors(vec, emb)
                 except (TypeError, ValueError):
                     continue  # dimension-mismatched legacy vector — skip
                 if existing_sim > best_existing_sim:

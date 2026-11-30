@@ -255,7 +255,7 @@ class CandidateManager:
                     found.extend(search_path.rglob("auto-config.yaml"))
                 except OSError:
                     continue
-        return _dedup_paths(found)
+        return sorted(_dedup_paths(found), key=str)
 
     @staticmethod
     def _governance_projection_bytes(path: Path) -> bytes:
@@ -621,8 +621,10 @@ class CandidateManager:
             if callable(getter):
                 paths = [Path(p) for p in getter()]
                 if paths:
-                    self._search_paths = paths
-                    return paths
+                    raw_local = getattr(loader, "_search_paths", None)
+                    if raw_local:
+                        self._search_paths = [Path(p) for p in raw_local]
+                    return _dedup_paths(paths)
             raw = getattr(loader, "_search_paths", None)
             if raw:
                 paths = [Path(p) for p in raw]
@@ -817,7 +819,7 @@ class CandidateManager:
                 if source_file:
                     try:
                         Path(source_file).resolve().relative_to(self._resolved_project_root)
-                    except ValueError:
+                    except (ValueError, OSError):
                         continue
             filtered.append(c)
 
