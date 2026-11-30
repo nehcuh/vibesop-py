@@ -1,0 +1,46 @@
+# 架构熵治理进度日志
+
+> **Version**: 8.8.0
+> **Branch**: `refactor/arch-entropy-governance`
+> **Started**: 2026-11-30
+
+---
+
+## 基线验证（Batch 0 · 摸底完成）
+
+- `ruff check .` & `ruff format --check .`: PASS（823 files）
+- `basedpyright --level error`: PASS（0 errors, 0 warnings, 0 notes）
+- `scripts/eval_routing.py --hermetic --check`: PASS（55/59 = 93.2%, 0 new fails, 4 known fails）
+- `scripts/check_docs.py`: PASS（0 broken links）
+- `scripts/check_doc_versions.py`: PASS（16 checked files consistent with 8.8.0）
+- `scripts/check_ci_decision_source.py`: PASS（12/12 registered）
+- `scripts/check_artifact_links.py --check-baseline ci/artifact-links-baseline.json`: PASS（1192 refs, 0 dangling）
+- `pytest -q tests/unit/core/routing/`: PASS（671 passed in 3.22s）
+- 实测发现：`vibe route "帮我排查数据库死锁问题" --json --minimal` 在沙箱中复现 B15（`PermissionError`），隔离 HOME 后复现 B19（stdout 污染非 JSON）且命中失败。
+
+---
+
+## 批次执行记录
+
+| Batch | 任务 | Commit | 状态 | 发现 Bug | 防回归验证（故意违规拦截） | 独立审查 |
+|---|---|---|---|---|---|---|
+| Batch 0 | 摸底报告、定位重思考、任务池、ADR-006 | pending | ✅ 完成 | B1–B20 | — | — |
+| Batch 1 | T1: 统一 Query 归一化 + 根治 `TriageCache` 命中率 + 近似命中层 + 统计 | — | ⏳ pending | — | — | — |
+| Batch 2 | T2: 移除死代码 `CacheManager` 接线 + 修路径与 Matcher 缓存 | — | ⏳ pending | — | — | — |
+| Batch 3 | T3: 修复 `_build_decomposition_skills` 统一复用 `bm25_recall` | — | ⏳ pending | — | — | — |
+| Review 1 | 独立子 Agent 审查（Batch 1–3） | — | ⏳ pending | — | — | — |
+| Batch 4 | T4: 修复 `integrations/skill_recommender.py` 与 `MultiIntentDetector` 污染 | — | ⏳ pending | — | — | — |
+| Batch 5 | T5: 收敛 3 套显式技能解析器 | — | ⏳ pending | — | — | — |
+| Batch 6 | T6: 修复子智能体适配契约 (`LightweightRouter`/`PlanBuilder`) + `PARALLEL_KEYWORDS` | — | ⏳ pending | — | — | — |
+| Review 2 | 独立子 Agent 审查（Batch 4–6） | — | ⏳ pending | — | — | — |
+| Batch 7 | T7: 修复 `UnifiedRouter` 配置/上下文传播 + `Orchestrator` LLM 接线 | — | ⏳ pending | — | — | — |
+| Batch 8 | T8: 统一 Embedding 单例与 `cosine_similarity` | — | ⏳ pending | — | — | — |
+| Batch 9 | T9: 修复 `CandidateManager` 沙箱 `PermissionError` 与外部技能安全审计绕过 | — | ⏳ pending | — | — | — |
+| Review 3 | 独立子 Agent 审查（Batch 7–9） | — | ⏳ pending | — | — | — |
+| Batch 10 | T10: 修复 `TFIDFMatcher` 小池守卫 & `LevenshteinMatcher` 中文分词 | — | ⏳ pending | — | — | — |
+| Batch 11 | T11: 统一 `ROLE_DEFAULT_SKILLS` & `extract_first_json_object` & `ClassifierAgent` | — | ⏳ pending | — | — | — |
+| Batch 12 | T12: `TriageCircuitBreaker` 跨进程持久化 | — | ⏳ pending | — | — | — |
+| Review 4 | 独立子 Agent 审查（Batch 10–12） | — | ⏳ pending | — | — | — |
+| Batch 13 | T13: 统一候选搜索文本投影 + 修复 `--json --minimal` stdout 污染 | — | ⏳ pending | — | — | — |
+| Batch 14 | T14: 治理 `core/exceptions.py` 内置异常遮蔽与 `__all__` 规范 | — | ⏳ pending | — | — | — |
+| Batch 15 | T15: 文档同步 + 权威「做什么用哪个」表 + `AGENTS.md`/`CLAUDE.md` + 3 场景 Agent 实测 | — | ⏳ pending | — | — | — |
