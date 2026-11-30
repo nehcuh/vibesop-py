@@ -288,3 +288,14 @@ class SkillRecommender:
             return packs
         except (ImportError, RuntimeError, OSError):
             return set()
+
+
+#: Unambiguous alias distinguishing project-stack skill recommendation from
+#: ``vibesop.integrations.skill_recommender.QuerySkillRecommender``.
+ProjectSkillRecommender = SkillRecommender
+
+__all__ = [
+    "ProjectSkillRecommender",
+    "SkillRecommendation",
+    "SkillRecommender",
+]

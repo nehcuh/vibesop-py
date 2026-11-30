@@ -102,7 +102,7 @@
 | 1 | **T1** | 统一 Query 归一化并根治 `TriageCache` 跨进程命中率杀手 + 安全近似命中层 + 命中率统计 | 96 | ✅ done | Batch 1 |
 | 2 | **T2** | 移除热路径死代码 `CacheManager`、修 `.vibe/.vibe/cache` 路径 Bug、修 `KeywordMatcher`/`TFIDFMatcher` 缓存 | 90 | ✅ done | Batch 2 |
 | 3 | **T3** | 修复 `_build_decomposition_skills` 活跃打分 Bug 并统一复用到 `bm25_recall` + 修 `triage_recall` 原子写入 | 88 | ✅ done | Batch 3 |
-| 4 | **T4** | 修复 `integrations/skill_recommender.py` 关键词/领域错位 Bug 及对 `MultiIntentDetector` 的误触发污染 | 85 | ⏳ pending | Batch 4 |
+| 4 | **T4** | 修复 `integrations/skill_recommender.py` 关键词/领域错位 Bug 及对 `MultiIntentDetector` 的误触发污染 | 85 | ✅ done | Batch 4 |
 | 5 | **T5** | 收敛 3 套显式技能解析器为唯一标准实现（支持 `/skill`, `!skill`, `@skill`, 中英文动词与短 ID 匹配） | 84 | ⏳ pending | Batch 5 |
 | 6 | **T6** | 修复子智能体适配契约（`LightweightRouter` + `PlanBuilder`）+ `PARALLEL_KEYWORDS` Bug + 消除 `_MANAGEMENT_SKILL_IDS` | 82 | ⏳ pending | Batch 6 |
 | 7 | **T7** | 修复 `UnifiedRouter` 配置/上下文传播与 `Orchestrator` LLM 工厂断线 + `enable_quality_boost` / `MultiIntentDetector` 死分支 | 80 | ⏳ pending | Batch 7 |
@@ -151,3 +151,4 @@
 | Query 归一化与跨进程 `TriageCache` | 5 份 query 归一化各自为政；`TriageCache` 仅空白/小写精确哈希、多轮前缀破坏命中、忽略 `use_cache`、无近似层与统计 | `task_id.normalize_query` + `miss_counter.normalize_miss_query` + `TriageCache` (v4: L1 归一精确 + L2 隐私保护 token-hash Jaccard + `TriageCacheStats`) | `TestQueryNormalizationSingleSource` + 6 项单测 | 标点/全半角/XML 包裹、多轮独立句与轻微改写均可跨进程命中缓存；`use_cache=False` 生效；可查 `cache_stats` |
 | 热路径死缓存与 Matcher 内部缓存 | `CacheManager` 在 `RouterFactory`/`UnifiedRouter` 白建目录零调用且默认拼 `.vibe/.vibe/cache`；`KeywordMatcher._cache` 缺候选池指纹且无界；`TFIDFMatcher._candidate_vectors` 空置；`CachedTokenizer` 零使用 | `TriageService(storage_dir=...)` 直连 `TriageCache`（`CacheManager`/`CachedTokenizer` 保留弃用兼容至 9.0）；`get_cache_path` 返回 `.vibe/cache`；`KeywordMatcher` 有界 LRU + 池指纹；`TFIDFMatcher` `fit()` 预计算缓存向量 | `TestCacheWiringInvariants` (4 项架构/回归测试) | 路由器初始化不再空建 `.vibe/cache`；跨池切换不再读到脏缓存；TF-IDF 省去每查询重向量化 |
 | 任务拆解技能召回与向量缓存写盘 | `UnifiedRouter._build_decomposition_skills` 自造 65 行打分器且 `cjk_keywords` 漏判是否在 query 中；`EmbeddingRecall._write_cache` 共用 `.tmp` 文件 | 统一复用 `lexical_recall.bm25_recall`（删除 65 行重复代码）；`EmbeddingRecall` 改用按 PID 隔离的 `.{pid}.tmp` + 启动清理 | `TestDecompositionSkillRecallInvariants` (3 项) | 任务拆解不再被无关 design/review/test 技能加分淹没；多进程并发写向量缓存不再互相覆盖 |
+| 查询技能推荐与多意图备选隔离 | `integrations/skill_recommender.py` 将关键词与领域名做 `in` 比较、脱离 query 静态打分、trigger 未 lowercase；`MultiIntentDetector` 将 `[RECOMMENDED]`/`[DISCOVER]` 备选误当路由竞争者；两套同名 `SkillRecommender` | 修复 query 领域对齐打分与大小写不敏感 trigger；`MultiIntentDetector` 过滤合成推荐备选并消除死分支；增设 `QuerySkillRecommender` / `ProjectSkillRecommender` 清晰别名 | `TestRecommenderAndMultiIntentInvariants` (2 项) + 单测 | 推荐备选不再误触发多意图编排；无关 query 不再拿到静态高分推荐 |

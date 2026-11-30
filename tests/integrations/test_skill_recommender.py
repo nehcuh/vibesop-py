@@ -88,3 +88,31 @@ class TestSkillRecommender:
         recommender = SkillRecommender()
         results = recommender.discover("debug", CANDIDATES, top_k=1)
         assert len(results) == 1
+
+    def test_unrelated_query_does_not_get_static_intent_keyword_matches(self):
+        recommender = SkillRecommender()
+        results = recommender.recommend("buy groceries tomorrow", CANDIDATES, top_k=4)
+        for rec in results:
+            assert rec.matched_keywords == []
+
+    def test_uppercase_triggers_match_case_insensitively(self):
+        recommender = SkillRecommender()
+        cands = [
+            {
+                "id": "custom/sql-audit",
+                "namespace": "custom",
+                "intent": "Database query audit",
+                "triggers": ["PostgreSQL", "DEADLOCK"],
+                "priority": "P1",
+            },
+            {
+                "id": "custom/other",
+                "namespace": "custom",
+                "intent": "Unrelated task",
+                "triggers": ["unrelated"],
+                "priority": "P1",
+            },
+        ]
+        results = recommender.recommend("help with postgresql deadlock", cands, top_k=2)
+        assert results[0].skill_id == "custom/sql-audit"
+        assert "2 trigger hits" in results[0].reason

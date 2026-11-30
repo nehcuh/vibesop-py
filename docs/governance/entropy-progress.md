@@ -27,9 +27,9 @@
 | Batch 0 | 摸底报告、定位重思考、任务池、ADR-006 | `04213ea8` | ✅ 完成 | B1–B20 | — | — |
 | Batch 1 | T1: 统一 Query 归一化 + 根治 `TriageCache` 命中率 + 近似命中层 + 统计 | `86c9a02c` | ✅ 完成 | B1 | ✅ 移除 `market/cache.py` 规范导入被 `TestQueryNormalizationSingleSource` 拦住 | — |
 | Batch 2 | T2: 移除死代码 `CacheManager` 接线 + 修路径与 Matcher 缓存 | `97ab236e` | ✅ 完成 | B2, B3 | ✅ 在 `router_factory.py` 重新导入 `CacheManager` 被 `TestCacheWiringInvariants` 拦住 | — |
-| Batch 3 | T3: 修复 `_build_decomposition_skills` 统一复用 `bm25_recall` | pending | ✅ 完成 | B4, B5 | ✅ 在 `triage_recall.py` 恢复共享 `.tmp` 被 `TestDecompositionSkillRecallInvariants` 拦住 | — |
-| Review 1 | 独立子 Agent 审查（Batch 1–3） | — | ⏳ pending | — | — | — |
-| Batch 4 | T4: 修复 `integrations/skill_recommender.py` 与 `MultiIntentDetector` 污染 | — | ⏳ pending | — | — | — |
+| Batch 3 | T3: 修复 `_build_decomposition_skills` 统一复用 `bm25_recall` | `0c3ae2c9` | ✅ 完成 | B4, B5 | ✅ 在 `triage_recall.py` 恢复共享 `.tmp` 被 `TestDecompositionSkillRecallInvariants` 拦住 | — |
+| Review 1 | 独立子 Agent 审查（Batch 1–3） | — | 🔄 进行中 | — | — | 审查中 |
+| Batch 4 | T4: 修复 `integrations/skill_recommender.py` 与 `MultiIntentDetector` 污染 | pending | ✅ 完成 | B6 | ✅ 取消 `MultiIntentDetector` 推荐过滤被 `TestRecommenderAndMultiIntentInvariants` 拦住 | — |
 | Batch 5 | T5: 收敛 3 套显式技能解析器 | — | ⏳ pending | — | — | — |
 | Batch 6 | T6: 修复子智能体适配契约 (`LightweightRouter`/`PlanBuilder`) + `PARALLEL_KEYWORDS` | — | ⏳ pending | — | — | — |
 | Review 2 | 独立子 Agent 审查（Batch 4–6） | — | ⏳ pending | — | — | — |

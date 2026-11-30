@@ -37,11 +37,18 @@ class SkillRecommender:
             for domain in domains
         )
 
-    def _intent_overlap(self, intent_lower: str) -> list[str]:
-        return [kw for kw in self._keyword_index if kw in intent_lower]
+    def _intent_overlap(self, intent_lower: str, matched_domains: Counter[str]) -> list[str]:
+        if not matched_domains:
+            return []
+        active_domains = set(matched_domains)
+        return [
+            kw
+            for kw, domains in self._keyword_index.items()
+            if kw in intent_lower and (domains & active_domains)
+        ]
 
     def _trigger_hits(self, triggers: list[Any], query_lower: str) -> int:
-        return sum(1 for t in triggers if t in query_lower)
+        return sum(1 for t in triggers if (tl := str(t).lower()) and tl in query_lower)
 
     def recommend(
         self,
@@ -55,6 +62,7 @@ class SkillRecommender:
         exclude = set(exclude_namespaces or [])
         query_lower = query.lower()
         matched_domains = self._match_domains(query)
+        active_domains = set(matched_domains)
         ns_counts: dict[str, int] = {}
         scored: list[Recommendation] = []
 
@@ -67,15 +75,16 @@ class SkillRecommender:
             triggers = c.get("triggers", [])
             priority = str(c.get("priority", "P2"))
 
-            intent_kw = self._intent_overlap(intent_lower)
+            intent_kw = self._intent_overlap(intent_lower, matched_domains)
             th = self._trigger_hits(triggers, query_lower)
-            score = min(len(intent_kw) / max(len(self._keyword_index) * 0.1, 1), 1.0) * 0.4
+            matched_cand_domains = {
+                domain for kw in intent_kw for domain in self._keyword_index[kw] & active_domains
+            }
+            score = min(len(intent_kw) / max(len(self._keyword_index) * 0.05, 1), 1.0) * 0.4
             score += min(th / max(len(triggers) * 0.3, 1), 1.0) * 0.3
             score += self._PRIORITY_WEIGHTS.get(priority, 0.4) * 0.2
             score += max(0, (1.0 - ns_counts.get(namespace, 0) * 0.3)) * 0.1
-            for kw in intent_kw:
-                if kw in matched_domains:
-                    score += 0.05
+            score += min(len(matched_cand_domains) * 0.05, 0.15)
 
             ns_counts[namespace] = ns_counts.get(namespace, 0) + 1
             reason_parts = []
@@ -110,6 +119,7 @@ class SkillRecommender:
         used = used_skill_ids or set()
         query_lower = query.lower()
         matched_domains = self._match_domains(query)
+        active_domains = set(matched_domains)
         scored: list[Recommendation] = []
 
         for c in candidates:
@@ -119,15 +129,16 @@ class SkillRecommender:
             triggers = c.get("triggers", [])
             priority = str(c.get("priority", "P2"))
 
-            intent_kw = self._intent_overlap(intent_lower)
+            intent_kw = self._intent_overlap(intent_lower, matched_domains)
             th = self._trigger_hits(triggers, query_lower)
-            score = min(len(intent_kw) / max(len(self._keyword_index) * 0.1, 1), 1.0) * 0.3
+            matched_cand_domains = {
+                domain for kw in intent_kw for domain in self._keyword_index[kw] & active_domains
+            }
+            score = min(len(intent_kw) / max(len(self._keyword_index) * 0.05, 1), 1.0) * 0.3
             score += min(th / max(len(triggers) * 0.3, 1), 1.0) * 0.3
             score += (1.0 if skill_id not in used else 0.2) * 0.2
             score += self._PRIORITY_WEIGHTS.get(priority, 0.4) * 0.2
-            for kw in intent_kw:
-                if kw in matched_domains:
-                    score += 0.05
+            score += min(len(matched_cand_domains) * 0.05, 0.15)
 
             reason_parts = []
             if skill_id not in used and intent_kw:
@@ -150,3 +161,14 @@ class SkillRecommender:
 
         scored.sort(key=lambda r: r.score, reverse=True)
         return scored[:top_k]
+
+
+#: Unambiguous alias distinguishing query-time candidate recommendation from
+#: ``vibesop.core.skills.recommender.ProjectSkillRecommender``.
+QuerySkillRecommender = SkillRecommender
+
+__all__ = [
+    "QuerySkillRecommender",
+    "Recommendation",
+    "SkillRecommender",
+]

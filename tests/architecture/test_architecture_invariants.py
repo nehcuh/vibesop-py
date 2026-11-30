@@ -129,3 +129,46 @@ class TestDecompositionSkillRecallInvariants:
         source = (SRC_ROOT / "core" / "routing" / "triage_recall.py").read_text(encoding="utf-8")
         assert "os.getpid()" in source
         assert '.with_suffix(".tmp")' not in source
+
+
+class TestRecommenderAndMultiIntentInvariants:
+    """Batch 4 (T4): synthetic recommendations must never false-trigger MultiIntentDetector,
+    and QuerySkillRecommender must not compare keywords directly against domain names."""
+
+    def test_skill_recommender_does_not_compare_keywords_against_matched_domains(self) -> None:
+        source = (SRC_ROOT / "integrations" / "skill_recommender.py").read_text(encoding="utf-8")
+        assert "if kw in matched_domains" not in source
+
+    def test_multi_intent_detector_ignores_synthetic_recommendation_alternatives(self) -> None:
+        from vibesop.core.models import RoutingLayer, RoutingResult, SkillRoute
+        from vibesop.core.orchestration.multi_intent_detector import MultiIntentDetector
+
+        detector = MultiIntentDetector()
+        result = RoutingResult(
+            primary=SkillRoute(
+                skill_id="builtin/systematic-debugging",
+                confidence=0.65,
+                layer=RoutingLayer.KEYWORD,
+                source="builtin",
+            ),
+            alternatives=[
+                SkillRoute(
+                    skill_id="external/recommended-noise",
+                    confidence=0.60,
+                    layer=RoutingLayer.KEYWORD,
+                    source="external",
+                    metadata={"recommended": True},
+                ),
+                SkillRoute(
+                    skill_id="external/discovery-noise",
+                    confidence=0.58,
+                    layer=RoutingLayer.KEYWORD,
+                    source="external",
+                    metadata={"discovery": True},
+                ),
+            ],
+            routing_path=[RoutingLayer.KEYWORD],
+            query="debug one issue",
+            duration_ms=1.0,
+        )
+        assert detector.should_decompose("debug one issue", result) is False

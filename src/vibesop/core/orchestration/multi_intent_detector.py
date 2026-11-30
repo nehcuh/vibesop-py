@@ -100,19 +100,12 @@ class MultiIntentDetector:
         """Fast heuristic check for multi-intent candidates.
 
         Returns True if ANY of the following conditions match:
-        - Query contains multi-intent conjunctions AND is long enough AND spans >= 2 intent domains
-        - Single-skill confidence is low AND top alternatives are strong
-        - Top two alternatives have close confidence scores
+        - Query is long enough and spans >= 2 intent domains
+        - Single-skill confidence is low AND top routing-matched alternatives are strong
+        - Top routing-matched alternative has a close confidence score to primary
         """
-        # Condition 1: Conjunction-based (requires >= 2 intent domains to reduce false positives)
-        if len(query) >= self.min_query_length and self._has_conjunctions(query):
-            intent_domains = self._count_intent_domains(query)
-            if intent_domains >= 2:
-                return True
-
-        # Condition 1b: Multiple intent domains detected (even without conjunctions)
-        intent_domains = self._count_intent_domains(query)
-        if intent_domains >= 2 and len(query) >= self.min_query_length:
+        # Condition 1: Multiple intent domains detected
+        if len(query) >= self.min_query_length and self._count_intent_domains(query) >= 2:
             return True
 
         if single_result.primary is None:
@@ -120,20 +113,27 @@ class MultiIntentDetector:
             return len(query) >= self.min_query_length * 2
 
         primary_conf = single_result.primary.confidence
+        # Exclude synthetic [RECOMMENDED]/[DISCOVER] suggestions appended by
+        # RouterResultMixin so passive recommendations never false-trigger
+        # multi-intent orchestration.
+        routed_alternatives = [
+            alt
+            for alt in single_result.alternatives
+            if not (alt.metadata or {}).get("recommended")
+            and not (alt.metadata or {}).get("discovery")
+        ]
 
         # Condition 2: Low confidence with strong alternatives
         if primary_conf < self.low_confidence_threshold:
             strong_alts = [
-                alt
-                for alt in single_result.alternatives
-                if alt.confidence >= self.alternative_threshold
+                alt for alt in routed_alternatives if alt.confidence >= self.alternative_threshold
             ]
             if len(strong_alts) >= 2:
                 return True
 
         # Condition 3: Close confidence gap between top candidates
-        if len(single_result.alternatives) >= 1:
-            top_alt = single_result.alternatives[0]
+        if routed_alternatives:
+            top_alt = routed_alternatives[0]
             gap = primary_conf - top_alt.confidence
             if (
                 gap < self.confidence_gap_threshold
