@@ -318,3 +318,56 @@ class TestTriageCircuitBreaker:
         assert len(cb._latencies_ms) == 10
         assert next(iter(cb._latencies_ms)) == 50.0  # oldest of the 10 kept
         assert list(cb._latencies_ms)[-1] == 140.0  # newest
+
+
+class TestTriageCircuitBreakerPersistence:
+    """Batch 12 (T12): cross-process circuit breaker persistence for CLI/Hook invocations."""
+
+    def test_three_failures_across_separate_instances_open_fourth_process(self, tmp_path) -> None:
+        # Process 1, 2, 3 each record one failure against the same .vibe dir
+        for i in range(3):
+            cb = TriageCircuitBreaker(
+                failure_threshold=3, cooldown_seconds=60, storage_dir=tmp_path
+            )
+            assert cb.can_execute() is True
+            cb.record_failure(reason=f"timeout-{i}")
+
+        # Process 4 sees OPEN state persisted on disk and fast-fails
+        cb4 = TriageCircuitBreaker(failure_threshold=3, cooldown_seconds=60, storage_dir=tmp_path)
+        assert cb4.state == "open"
+        assert cb4.can_execute() is False
+
+    def test_persisted_breaker_recovers_after_cooldown_and_success(self, tmp_path) -> None:
+        with patch("vibesop.core.routing.circuit_breaker.time.time", return_value=1000.0):
+            cb1 = TriageCircuitBreaker(
+                failure_threshold=1, cooldown_seconds=60, storage_dir=tmp_path
+            )
+            cb1.record_failure(reason="503")
+            assert cb1.state == "open"
+
+        # Within cooldown: second process stays OPEN
+        with patch("vibesop.core.routing.circuit_breaker.time.time", return_value=1030.0):
+            cb2 = TriageCircuitBreaker(
+                failure_threshold=1, cooldown_seconds=60, storage_dir=tmp_path
+            )
+            assert cb2.can_execute() is False
+
+        # After cooldown: third process probes (HALF_OPEN) and closes on success
+        with patch("vibesop.core.routing.circuit_breaker.time.time", return_value=1070.0):
+            cb3 = TriageCircuitBreaker(
+                failure_threshold=1, cooldown_seconds=60, storage_dir=tmp_path
+            )
+            assert cb3.can_execute() is True
+            assert cb3.state == "half_open"
+            cb3.record_success(latency_ms=42.0)
+
+        # Fourth process observes CLOSED state
+        cb4 = TriageCircuitBreaker(failure_threshold=1, cooldown_seconds=60, storage_dir=tmp_path)
+        assert cb4.state == "closed"
+        assert cb4.can_execute() is True
+
+    def test_corrupt_breaker_file_fails_open(self, tmp_path) -> None:
+        (tmp_path / "triage_breaker.json").write_text("{corrupt", encoding="utf-8")
+        cb = TriageCircuitBreaker(storage_dir=tmp_path)
+        assert cb.state == "closed"
+        assert cb.can_execute() is True

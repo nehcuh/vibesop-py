@@ -701,3 +701,52 @@ class TestOrchestrationSingleSourceInvariants:
         )
         assert res.pattern == WorkflowPattern.RED_TEAM
         mock_analyzer.analyze.assert_not_called()
+
+
+class TestCircuitBreakerPersistenceInvariants:
+    """Batch 12 (T12): TriageService must wire persistent storage_dir into
+    TriageCircuitBreaker so CLI/Hook invocations share failure/cooldown state."""
+
+    def test_triage_service_wires_persistent_circuit_breaker(self, tmp_path: Path) -> None:
+        from unittest.mock import MagicMock
+
+        from vibesop.core.config import RoutingConfig
+        from vibesop.core.routing.triage_service import TriageService
+
+        vibe_dir = tmp_path / ".vibe"
+        ts1 = TriageService(
+            config=RoutingConfig(ai_triage_circuit_breaker_failure_threshold=2),
+            cost_tracker=MagicMock(),
+            prefilter=MagicMock(),
+            storage_dir=vibe_dir,
+        )
+        assert ts1._circuit_breaker.storage_dir == vibe_dir
+        ts1._circuit_breaker.record_failure(reason="err1")
+        ts1._circuit_breaker.record_failure(reason="err2")
+
+        ts2 = TriageService(
+            config=RoutingConfig(ai_triage_circuit_breaker_failure_threshold=2),
+            cost_tracker=MagicMock(),
+            prefilter=MagicMock(),
+            storage_dir=vibe_dir,
+        )
+        assert ts2._circuit_breaker.can_execute() is False
+
+    def test_circuit_breaker_uses_atomic_writer_for_persistence(self) -> None:
+        cb_path = SRC_ROOT / "core" / "routing" / "circuit_breaker.py"
+        tree = ast.parse(cb_path.read_text(encoding="utf-8"), filename=str(cb_path))
+        save_fn = next(
+            (
+                n
+                for n in ast.walk(tree)
+                if isinstance(n, ast.FunctionDef) and n.name == "_save_state_fail_open"
+            ),
+            None,
+        )
+        assert save_fn is not None
+        atomic_imports = [
+            n
+            for n in ast.walk(save_fn)
+            if isinstance(n, ast.ImportFrom) and n.module == "vibesop.utils.atomic_writer"
+        ]
+        assert atomic_imports, "_save_state_fail_open must persist via vibesop.utils.atomic_writer"

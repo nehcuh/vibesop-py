@@ -38,8 +38,8 @@
 | Batch 9 | T9: 修复 `CandidateManager` 沙箱 `PermissionError`、原子写盘、`~/.vibe/skills` 失效、外部安全审计绕过与循环导入 | `3968d316` | ✅ 完成 | B15, B21 | ✅ 在 `_save_to_disk_cache` 恢复裸 `.write_text()` 被 `TestCandidateDiscoveryAndSafetyInvariants` 拦住 | — |
 | Review 3 | 独立子 Agent 审查（Batch 7–9） | `bc2e9fc7` | ✅ 已闭环 | 1×P0 + 5×P1 + 6×P2 | ✅ 全部吸收修复（symlink/祖先目录/`enable_external=False` 审计绕过封堵、`VIBE_AI_TRIAGE_ENABLED=0` 隔离、`routing_config.setter` 同步熔断器/embedding/清缓存、单飞 embedding 缓存与 monkeypatch 兼容、动态 `EXTERNAL_PATHS`、全仓去除 `_cosine` 重复、AST 守卫升级） | REQUEST_CHANGES → 已全部修复 |
 | Batch 10 | T10: 修复 `TFIDFMatcher` 小池守卫 & `LevenshteinMatcher` / `_layers` 中文分词收敛 | `7c0d5729` | ✅ 完成 | B16 | ✅ 在 `TFIDFMatcher.fit()` 恢复裸 `IDFTable.build()` 被 `TestMatcherIdfAndTokenizerInvariants` 拦住 | — |
-| Batch 11 | T11: 统一 `ROLE_DEFAULT_SKILLS`、`extract_first_json_object` 与 `ClassifierAgent` 复用分析器 | pending | ✅ 完成 | B17 | ✅ 在 `semantic_intent_analyzer.py` 重定义 `_ROLE_SKILL_HINTS` 被 `TestOrchestrationSingleSourceInvariants` 拦住 | — |
-| Batch 12 | T12: `TriageCircuitBreaker` 跨进程持久化 | — | ⏳ pending | — | — | — |
+| Batch 11 | T11: 统一 `ROLE_DEFAULT_SKILLS`、`extract_first_json_object` 与 `ClassifierAgent` 复用分析器 | `bd6a1176` | ✅ 完成 | B17 | ✅ 在 `semantic_intent_analyzer.py` 重定义 `_ROLE_SKILL_HINTS` 被 `TestOrchestrationSingleSourceInvariants` 拦住 | — |
+| Batch 12 | T12: `TriageCircuitBreaker` 跨进程持久化（`.vibe/triage_breaker.json` + 锁 + 原子写） | pending | ✅ 完成 | B18 | ✅ 移除 `TriageService` 传入的 `storage_dir` 被 `TestCircuitBreakerPersistenceInvariants` 拦住 | — |
 | Review 4 | 独立子 Agent 审查（Batch 10–12） | — | ⏳ pending | — | — | — |
 | Batch 13 | T13: 统一候选搜索文本投影 + 修复 `--json --minimal` stdout 污染 | — | ⏳ pending | — | — | — |
 | Batch 14 | T14: 治理 `core/exceptions.py` 内置异常遮蔽与 `__all__` 规范 | — | ⏳ pending | — | — | — |

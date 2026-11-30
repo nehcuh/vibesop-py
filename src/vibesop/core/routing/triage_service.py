@@ -189,6 +189,7 @@ class TriageService:
                 config, "ai_triage_circuit_breaker_latency_threshold_ms", 500.0
             ),
             cooldown_seconds=getattr(config, "ai_triage_circuit_breaker_cooldown_seconds", 60),
+            storage_dir=resolved_vibe_dir,
         )
 
     @property

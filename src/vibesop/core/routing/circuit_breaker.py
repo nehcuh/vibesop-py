@@ -10,14 +10,19 @@ When open, AI Triage fast-fails and falls through to the matcher pipeline.
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+_BREAKER_SCHEMA_VERSION = 1
+_MAX_BACKWARD_CLOCK_SKEW_SECONDS = 5.0
 
 
 class CircuitState(Enum):
@@ -32,6 +37,11 @@ class TriageCircuitBreaker:
 
     Tracks recent call outcomes and latencies to decide whether to allow
     the next LLM call or fast-fail and let the matcher pipeline handle it.
+
+    When ``storage_dir`` is provided (e.g. ``.vibe/``), state is persisted
+    atomically in ``triage_breaker.json`` under an advisory cross-process lock
+    so repeated CLI/Hook invocations share failure counts and cooldown windows.
+    All disk IO is fail-open and never breaks routing.
     """
 
     enabled: bool = True
@@ -39,76 +49,213 @@ class TriageCircuitBreaker:
     latency_threshold_ms: float = 500.0
     cooldown_seconds: int = 60
     latency_window_size: int = 10
+    storage_dir: str | Path | None = None
 
     _state: CircuitState = field(default=CircuitState.CLOSED, repr=False)
     _consecutive_failures: int = field(default=0, repr=False)
     _last_failure_time: float | None = field(default=None, repr=False)
+    _last_failure_epoch: float | None = field(default=None, repr=False)
     _latencies_ms: deque[float] = field(default_factory=lambda: deque(maxlen=10), repr=False)
     _last_trip_reason: str | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        if self._latencies_ms.maxlen != self.latency_window_size:
+            self._latencies_ms = deque(self._latencies_ms, maxlen=max(1, self.latency_window_size))
+        if self.storage_dir is not None:
+            self._load_state_fail_open()
+
+    @property
+    def _state_path(self) -> Path | None:
+        if self.storage_dir is None:
+            return None
+        return Path(self.storage_dir) / "triage_breaker.json"
+
+    @property
+    def _lock_path(self) -> Path | None:
+        if self.storage_dir is None:
+            return None
+        return Path(self.storage_dir) / "triage_breaker.lock"
+
+    def _load_state_fail_open(self) -> None:
+        """Load persisted breaker state from disk, ignoring any IO or parse errors."""
+        state_path = self._state_path
+        if state_path is None:
+            return
+        try:
+            if not state_path.exists():
+                return
+            data = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            return
+        if not isinstance(data, dict) or data.get("v") != _BREAKER_SCHEMA_VERSION:
+            return
+        try:
+            self._state = CircuitState(str(data.get("state", CircuitState.CLOSED.value)))
+        except ValueError:
+            self._state = CircuitState.CLOSED
+        try:
+            self._consecutive_failures = max(0, int(data.get("consecutive_failures", 0)))
+        except (TypeError, ValueError):
+            self._consecutive_failures = 0
+        raw_epoch = data.get("last_failure_epoch")
+        self._last_failure_epoch = float(raw_epoch) if isinstance(raw_epoch, (int, float)) else None
+        raw_reason = data.get("last_trip_reason")
+        self._last_trip_reason = str(raw_reason) if isinstance(raw_reason, str) else None
+        raw_latencies = data.get("latencies_ms")
+        if isinstance(raw_latencies, list):
+            valid = [float(x) for x in raw_latencies if isinstance(x, (int, float))]
+            self._latencies_ms = deque(valid, maxlen=max(1, self.latency_window_size))
+
+    def _save_state_fail_open(self) -> None:
+        """Atomically persist breaker state to disk, swallowing all IO errors."""
+        state_path = self._state_path
+        if state_path is None:
+            return
+        from vibesop.utils.atomic_writer import AtomicWriteError
+        from vibesop.utils.atomic_writer import write_text as atomic_write_text
+
+        try:
+            payload = json.dumps(
+                {
+                    "v": _BREAKER_SCHEMA_VERSION,
+                    "state": self._state.value,
+                    "consecutive_failures": self._consecutive_failures,
+                    "last_failure_epoch": self._last_failure_epoch,
+                    "last_trip_reason": self._last_trip_reason,
+                    "latencies_ms": list(self._latencies_ms),
+                },
+                ensure_ascii=False,
+            )
+            atomic_write_text(state_path, payload, encoding="utf-8")
+        except (OSError, AtomicWriteError) as e:
+            logger.debug("Circuit breaker state persist skipped: %s", e)
+
+    def _with_persisted_lock(self, fn: Any) -> Any:
+        """Run *fn()* with cross-process lock + reload/save when storage_dir is set."""
+        lock_path = self._lock_path
+        if lock_path is None:
+            return fn()
+        try:
+            from vibesop.utils.file_lock import cross_process_lock
+
+            with cross_process_lock(lock_path, blocking=False):
+                self._load_state_fail_open()
+                result = fn()
+                self._save_state_fail_open()
+                return result
+        except Exception as e:
+            logger.debug("Circuit breaker lock unavailable (fail-open): %s", e)
+            return fn()
+
+    def _cooldown_elapsed(self) -> tuple[bool, float]:
+        """Return ``(elapsed_ok, elapsed_seconds)`` using wall-clock when persisted."""
+        if self.storage_dir is not None:
+            if self._last_failure_epoch is None:
+                return True, float(self.cooldown_seconds)
+            now = time.time()
+            # Guard against large backward NTP clock jumps so the breaker self-heals.
+            if self._last_failure_epoch > now + _MAX_BACKWARD_CLOCK_SKEW_SECONDS:
+                return True, float(self.cooldown_seconds)
+            elapsed = max(0.0, now - self._last_failure_epoch)
+            return elapsed >= self.cooldown_seconds, elapsed
+        if self._last_failure_time is None:
+            return True, float(self.cooldown_seconds)
+        elapsed = time.monotonic() - self._last_failure_time
+        return elapsed >= self.cooldown_seconds, elapsed
 
     def can_execute(self) -> bool:
         """Check whether the next AI Triage call is allowed."""
         if not self.enabled:
             return True
 
+        if self.storage_dir is not None:
+            self._load_state_fail_open()
+
         if self._state == CircuitState.CLOSED:
             return True
 
         if self._state == CircuitState.OPEN:
-            if self._last_failure_time is None:
-                self._state = CircuitState.HALF_OPEN
-                return True
-            elapsed = time.monotonic() - self._last_failure_time
-            if elapsed >= self.cooldown_seconds:
-                logger.debug(f"Circuit breaker entering HALF_OPEN after {elapsed:.0f}s cooldown")
+            elapsed_ok, elapsed = self._cooldown_elapsed()
+            if elapsed_ok:
+                logger.debug(
+                    "Circuit breaker entering HALF_OPEN after %.0fs cooldown",
+                    elapsed,
+                )
+                if self.storage_dir is not None:
+
+                    def _transition_half_open() -> bool:
+                        if self._state != CircuitState.OPEN:
+                            return True
+                        ok, _ = self._cooldown_elapsed()
+                        if ok:
+                            self._state = CircuitState.HALF_OPEN
+                            return True
+                        return False
+
+                    return bool(self._with_persisted_lock(_transition_half_open))
                 self._state = CircuitState.HALF_OPEN
                 return True
             logger.debug(
-                f"Circuit breaker OPEN ({self._last_trip_reason}), "
-                f"cooldown remaining {self.cooldown_seconds - elapsed:.0f}s"
+                "Circuit breaker OPEN (%s), cooldown remaining %.0fs",
+                self._last_trip_reason,
+                self.cooldown_seconds - elapsed,
             )
             return False
 
-        # HALF_OPEN: allow exactly one test call
+        # HALF_OPEN: allow probe call
         return True
 
     def record_success(self, latency_ms: float) -> None:
         """Record a successful LLM call."""
-        self._consecutive_failures = 0
-        self._latencies_ms.append(latency_ms)
 
-        if self._state == CircuitState.HALF_OPEN:
-            logger.debug("Circuit breaker CLOSED after successful HALF_OPEN call")
-            self._state = CircuitState.CLOSED
-            self._last_failure_time = None
-            self._last_trip_reason = None
+        def _apply() -> None:
+            self._consecutive_failures = 0
+            self._latencies_ms.append(latency_ms)
+
+            if self._state == CircuitState.HALF_OPEN:
+                logger.debug("Circuit breaker CLOSED after successful HALF_OPEN call")
+                self._state = CircuitState.CLOSED
+                self._last_failure_time = None
+                self._last_failure_epoch = None
+                self._last_trip_reason = None
+
+        self._with_persisted_lock(_apply)
 
     def record_failure(self, latency_ms: float | None = None, reason: str | None = None) -> None:
         """Record a failed LLM call."""
-        self._consecutive_failures += 1
-        if latency_ms is not None:
-            self._latencies_ms.append(latency_ms)
 
-        # Check if we should trip
-        if self._state == CircuitState.HALF_OPEN:
-            logger.debug("Circuit breaker OPEN after HALF_OPEN failure")
-            self._trip(reason or "half_open_failure")
-            return
+        def _apply() -> None:
+            self._consecutive_failures += 1
+            if latency_ms is not None:
+                self._latencies_ms.append(latency_ms)
 
-        if self._consecutive_failures >= self.failure_threshold:
-            self._trip(reason or f"{self._consecutive_failures} consecutive failures")
-            return
+            # Check if we should trip
+            if self._state == CircuitState.HALF_OPEN:
+                logger.debug("Circuit breaker OPEN after HALF_OPEN failure")
+                self._trip(reason or "half_open_failure")
+                return
+
+            if self._consecutive_failures >= self.failure_threshold:
+                self._trip(reason or f"{self._consecutive_failures} consecutive failures")
+                return
+
+        self._with_persisted_lock(_apply)
 
     def trip(self, reason: str) -> None:
         """Manually trip the circuit (e.g., budget exhausted)."""
-        if self._state == CircuitState.OPEN:
-            return
-        logger.warning(f"AI Triage circuit breaker tripped: {reason}")
-        self._trip(reason)
+
+        def _apply() -> None:
+            if self._state == CircuitState.OPEN:
+                return
+            logger.warning("AI Triage circuit breaker tripped: %s", reason)
+            self._trip(reason)
+
+        self._with_persisted_lock(_apply)
 
     def _trip(self, reason: str) -> None:
         self._state = CircuitState.OPEN
         self._last_failure_time = time.monotonic()
+        self._last_failure_epoch = time.time()
         self._last_trip_reason = reason
 
     def check_latency(self) -> bool:
@@ -120,13 +267,17 @@ class TriageCircuitBreaker:
 
     def maybe_trip_on_latency(self) -> None:
         """Trip the circuit if recent average latency exceeds threshold."""
-        if not self.enabled or self._state != CircuitState.CLOSED:
-            return
-        if len(self._latencies_ms) < 3:
-            return
-        avg_latency = sum(self._latencies_ms) / len(self._latencies_ms)
-        if avg_latency > self.latency_threshold_ms:
-            self._trip(f"avg latency {avg_latency:.0f}ms > {self.latency_threshold_ms:.0f}ms")
+
+        def _apply() -> None:
+            if not self.enabled or self._state != CircuitState.CLOSED:
+                return
+            if len(self._latencies_ms) < 3:
+                return
+            avg_latency = sum(self._latencies_ms) / len(self._latencies_ms)
+            if avg_latency > self.latency_threshold_ms:
+                self._trip(f"avg latency {avg_latency:.0f}ms > {self.latency_threshold_ms:.0f}ms")
+
+        self._with_persisted_lock(_apply)
 
     @property
     def state(self) -> str:
