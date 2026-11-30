@@ -115,12 +115,13 @@ class TriageService:
         config: RoutingConfig,
         cost_tracker: TriageCostTracker,
         prefilter: CandidatePrefilter,
-        cache_manager: CacheManager,
-        get_skill_source: Callable[..., str],
+        cache_manager: CacheManager | None = None,
+        get_skill_source: Callable[..., str] = lambda _sid, ns: str(ns),
         llm_factory: LLMFactory | None = None,
         prompt_builder: PromptBuilder | None = None,
         triage_cache: TriageCache | None = None,
         embedding_recall: EmbeddingRecall | None = None,
+        storage_dir: str | Path | None = None,
     ) -> None:
         self._config = config
         self._cost_tracker = cost_tracker
@@ -128,43 +129,47 @@ class TriageService:
         # Consecutive unstructured-reply drops (reset on any structured
         # reply); drives the "provider format incompatible" warning.
         self._unstructured_drops = 0
-        # Retained for backward compatibility and to locate the .vibe dir
-        # below; triage results are no longer cached via CacheManager (the
-        # persistent TriageCache is the single triage cache).
+        # Optional backward-compatible reference (deprecated in 8.8.0; prefer
+        # passing storage_dir directly). Never read/written by triage.
         self._cache_manager = cache_manager
         self._get_skill_source = get_skill_source
         self._llm_factory = llm_factory
         self._prompt_builder = prompt_builder
         self._llm: Any | None = None
+
+        resolved_vibe_dir: Path | None
+        if storage_dir is not None:
+            resolved_vibe_dir = Path(storage_dir)
+        else:
+            cache_dir = getattr(cache_manager, "cache_dir", None)
+            resolved_vibe_dir = (
+                _resolve_vibe_dir(cache_dir) if isinstance(cache_dir, (str, Path)) else None
+            )
+
         # Persistent cross-process cache (.vibe/triage_cache.json) — the only
-        # cache backing triage results. Its dir is derived from the in-memory
-        # cache's dir (.vibe/cache -> .vibe); disabled when no real cache dir
-        # is available (e.g. mocked in tests).
+        # cache backing triage results. Disabled when no storage dir is given
+        # (e.g. mocked in unit tests).
         if triage_cache is not None:
             self._triage_cache = triage_cache
         else:
-            cache_dir = getattr(cache_manager, "cache_dir", None)
             self._triage_cache = (
-                TriageCache(_resolve_vibe_dir(cache_dir))
-                if isinstance(cache_dir, (str, Path))
-                else None
+                TriageCache(resolved_vibe_dir) if resolved_vibe_dir is not None else None
             )
         # Embedding recall for the candidate prefilter, persisted alongside
-        # the triage cache (.vibe/skill_embeddings.json). None when no real
-        # cache dir is available; the prefilter then uses KeywordMatcher.
+        # the triage cache (.vibe/skill_embeddings.json). None when no storage
+        # dir is available; the prefilter then uses BM25 recall.
         if embedding_recall is not None:
             self._embedding_recall = embedding_recall
             # Injected recall: its configured floor is authoritative — the
             # config sync in prefilter_ai_triage_candidates skips it.
             self._owns_embedding_recall = False
         else:
-            cache_dir = getattr(cache_manager, "cache_dir", None)
             self._embedding_recall = (
                 EmbeddingRecall(
-                    _resolve_vibe_dir(cache_dir),
+                    resolved_vibe_dir,
                     min_similarity=self._recall_min_similarity(),
                 )
-                if isinstance(cache_dir, (str, Path))
+                if resolved_vibe_dir is not None
                 else None
             )
             self._owns_embedding_recall = self._embedding_recall is not None

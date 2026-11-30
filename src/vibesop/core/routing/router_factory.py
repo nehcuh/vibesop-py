@@ -31,7 +31,6 @@ from vibesop.core.optimization import (
     PreferenceBooster,
     SkillClusterIndex,
 )
-from vibesop.core.routing.cache import CacheManager
 from vibesop.core.routing.candidate_manager import CandidateManager
 from vibesop.core.routing.conflict import (
     ConfidenceGapStrategy,
@@ -175,13 +174,12 @@ class RouterFactory:
         return cluster_index, prefilter, conflict_resolver, preference_booster
 
     # ------------------------------------------------------------------
-    # Infrastructure (cache, candidates, cost tracking)
+    # Infrastructure (candidates, cost tracking)
     # ------------------------------------------------------------------
-    def build_infrastructure(self) -> tuple[CacheManager, CandidateManager, TriageCostTracker]:
-        cache_manager = CacheManager(cache_dir=self.project_root / ".vibe" / "cache")
+    def build_infrastructure(self) -> tuple[CandidateManager, TriageCostTracker]:
         candidate_manager = CandidateManager(self.project_root)
         cost_tracker = TriageCostTracker(storage_dir=self.project_root / ".vibe")
-        return cache_manager, candidate_manager, cost_tracker
+        return candidate_manager, cost_tracker
 
     # ------------------------------------------------------------------
     # Tracer

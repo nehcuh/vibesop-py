@@ -298,9 +298,7 @@ class UnifiedRouter(
             self._preference_booster,
         ) = factory.build_optimization_infrastructure(self._optimization_config)
 
-        self._cache_manager, self._candidate_manager, self._cost_tracker = (
-            factory.build_infrastructure()
-        )
+        self._candidate_manager, self._cost_tracker = factory.build_infrastructure()
 
         self._tracer = factory.build_tracer()
         factory.register_atexit(self._candidate_manager)
@@ -321,10 +319,10 @@ class UnifiedRouter(
             config=self._config,
             cost_tracker=self._cost_tracker,
             prefilter=self._prefilter,
-            cache_manager=self._cache_manager,
             get_skill_source=self._get_skill_source,
             llm_factory=llm_factory,
             prompt_builder=prompt_builder,
+            storage_dir=self.project_root / ".vibe",
         )
         self._matcher_pipeline = MatcherPipeline(
             matchers=self._matchers,

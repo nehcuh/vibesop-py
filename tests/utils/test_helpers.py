@@ -217,14 +217,14 @@ class TestGetCachePath:
     """Tests for get_cache_path function."""
 
     def test_returns_correct_path_structure(self, tmp_path: Path) -> None:
-        """Test that cache path includes .vibe/.vibe/cache and path parts."""
+        """Test that cache path resolves to .vibe/cache (never doubled .vibe/.vibe/cache)."""
         result = get_cache_path(tmp_path, "sub", "file.txt")
-        assert result == tmp_path / ".vibe" / ".vibe/cache" / "sub" / "file.txt"
+        assert result == tmp_path / ".vibe" / "cache" / "sub" / "file.txt"
 
     def test_no_extra_parts(self, tmp_path: Path) -> None:
         """Test cache path with no additional parts."""
         result = get_cache_path(tmp_path)
-        assert result == tmp_path / ".vibe" / ".vibe/cache"
+        assert result == tmp_path / ".vibe" / "cache"
 
 
 class TestGetConfigPath:

@@ -100,7 +100,7 @@
 | 排名 | ID | 任务项 | 评分 | 状态 | 批次 |
 |---:|---|---|---:|---|---|
 | 1 | **T1** | 统一 Query 归一化并根治 `TriageCache` 跨进程命中率杀手 + 安全近似命中层 + 命中率统计 | 96 | ✅ done | Batch 1 |
-| 2 | **T2** | 移除热路径死代码 `CacheManager`、修 `.vibe/.vibe/cache` 路径 Bug、修 `KeywordMatcher`/`TFIDFMatcher` 缓存 | 90 | ⏳ pending | Batch 2 |
+| 2 | **T2** | 移除热路径死代码 `CacheManager`、修 `.vibe/.vibe/cache` 路径 Bug、修 `KeywordMatcher`/`TFIDFMatcher` 缓存 | 90 | ✅ done | Batch 2 |
 | 3 | **T3** | 修复 `_build_decomposition_skills` 活跃打分 Bug 并统一复用到 `bm25_recall` + 修 `triage_recall` 原子写入 | 88 | ⏳ pending | Batch 3 |
 | 4 | **T4** | 修复 `integrations/skill_recommender.py` 关键词/领域错位 Bug 及对 `MultiIntentDetector` 的误触发污染 | 85 | ⏳ pending | Batch 4 |
 | 5 | **T5** | 收敛 3 套显式技能解析器为唯一标准实现（支持 `/skill`, `!skill`, `@skill`, 中英文动词与短 ID 匹配） | 84 | ⏳ pending | Batch 5 |
@@ -149,3 +149,4 @@
 | 概念 | 原有份数与走样 | 标准实现 | 防回归检查 | 可见变化 |
 |---|---|---|---|---|
 | Query 归一化与跨进程 `TriageCache` | 5 份 query 归一化各自为政；`TriageCache` 仅空白/小写精确哈希、多轮前缀破坏命中、忽略 `use_cache`、无近似层与统计 | `task_id.normalize_query` + `miss_counter.normalize_miss_query` + `TriageCache` (v4: L1 归一精确 + L2 隐私保护 token-hash Jaccard + `TriageCacheStats`) | `TestQueryNormalizationSingleSource` + 6 项单测 | 标点/全半角/XML 包裹、多轮独立句与轻微改写均可跨进程命中缓存；`use_cache=False` 生效；可查 `cache_stats` |
+| 热路径死缓存与 Matcher 内部缓存 | `CacheManager` 在 `RouterFactory`/`UnifiedRouter` 白建目录零调用且默认拼 `.vibe/.vibe/cache`；`KeywordMatcher._cache` 缺候选池指纹且无界；`TFIDFMatcher._candidate_vectors` 空置；`CachedTokenizer` 零使用 | `TriageService(storage_dir=...)` 直连 `TriageCache`（`CacheManager`/`CachedTokenizer` 保留弃用兼容至 9.0）；`get_cache_path` 返回 `.vibe/cache`；`KeywordMatcher` 有界 LRU + 池指纹；`TFIDFMatcher` `fit()` 预计算缓存向量 | `TestCacheWiringInvariants` (4 项架构/回归测试) | 路由器初始化不再空建 `.vibe/cache`；跨池切换不再读到脏缓存；TF-IDF 省去每查询重向量化 |

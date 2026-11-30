@@ -9,6 +9,7 @@ This module provides production-ready implementations of the IMatcher protocol:
 
 from __future__ import annotations
 
+import collections
 import math
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -87,9 +88,11 @@ def _is_meaningful_token(token: str) -> bool:
 class KeywordMatcher:
     """Fast keyword-based matcher."""
 
+    _MAX_CACHE_SIZE = 256
+
     def __init__(self, config: MatcherConfig | None = None):
         self._config = config or MatcherConfig()
-        self._cache: dict[str, list[MatchResult]] = {}
+        self._cache: collections.OrderedDict[str, list[MatchResult]] = collections.OrderedDict()
         self._idf: IDFTable | None = None
 
     def match(
@@ -100,8 +103,10 @@ class KeywordMatcher:
         top_k: int = 10,
     ) -> list[MatchResult]:
         """Match query against candidates using keyword detection."""
-        cache_key = f"keyword:{query}"
+        pool_sig = tuple(str(c.get("id", "")) for c in candidates)
+        cache_key = f"keyword:{self._config.min_confidence}:{hash(pool_sig)}:{query}"
         if self._config.use_cache and cache_key in self._cache:
+            self._cache.move_to_end(cache_key)
             return self._cache[cache_key][:top_k]
 
         # Tokenize query
@@ -134,7 +139,10 @@ class KeywordMatcher:
         results.sort(key=lambda r: r.confidence, reverse=True)
 
         if self._config.use_cache:
+            if len(self._cache) >= self._MAX_CACHE_SIZE:
+                self._cache.popitem(last=False)
             self._cache[cache_key] = results
+            self._cache.move_to_end(cache_key)
 
         return results[:top_k]
 
@@ -412,21 +420,31 @@ class TFIDFMatcher:
         self._tfidf_calc = TFIDFCalculator()
         self._similarity_calc = SimilarityCalculator(metric=SimilarityMetric.COSINE)
         self._fitted = False
-        self._candidate_vectors: dict[str, dict[str, float]] = {}
+        self._candidate_vectors: dict[str, tuple[str, Any]] = {}
         self._idf: IDFTable | None = None
 
     def fit(self, candidates: list[dict[str, Any]]) -> None:
-        documents = []
+        documents: list[list[str]] = []
+        candidate_texts: list[tuple[str, str]] = []
         self._candidate_ids = []
 
         for candidate in candidates:
+            skill_id = str(candidate.get("id", ""))
             text = self._candidate_to_text(candidate)
             tokens = tokenize(text, self._config.tokenizer_config)
             documents.append(tokens)
-            self._candidate_ids.append(candidate.get("id", ""))
+            candidate_texts.append((skill_id, text))
+            self._candidate_ids.append(skill_id)
 
         # Fit TF-IDF
         self._tfidf_calc.fit(documents)
+        # Pre-compute & cache candidate TF-IDF vectors keyed by (skill_id -> (text, vec))
+        # so match() avoids re-tokenizing and re-transforming every candidate per query.
+        self._candidate_vectors = {
+            skill_id: (text, self._tfidf_calc.transform(tokens))
+            for (skill_id, text), tokens in zip(candidate_texts, documents, strict=True)
+            if skill_id
+        }
         # Pool-level IDF for the anchor gate (shares the candidate-token
         # definition with KeywordMatcher so both matchers gate identically).
         # Skip degenerate pools (<2 docs): every token would get w=1.0,
@@ -456,8 +474,14 @@ class TFIDFMatcher:
         for candidate in candidates:
             skill_id = str(candidate.get("id", ""))
             candidate_text = self._candidate_to_text(candidate)
-            candidate_tokens = tokenize(candidate_text, self._config.tokenizer_config)
-            candidate_vec = self._tfidf_calc.transform(candidate_tokens)
+            cached = self._candidate_vectors.get(skill_id) if self._config.use_cache else None
+            if cached is not None and cached[0] == candidate_text:
+                candidate_vec = cached[1]
+            else:
+                candidate_tokens = tokenize(candidate_text, self._config.tokenizer_config)
+                candidate_vec = self._tfidf_calc.transform(candidate_tokens)
+                if self._config.use_cache and skill_id:
+                    self._candidate_vectors[skill_id] = (candidate_text, candidate_vec)
 
             # Calculate cosine similarity using TF-IDF vectors
             score = query_vec.dot_product(candidate_vec)

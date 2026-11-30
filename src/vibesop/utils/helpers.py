@@ -131,7 +131,7 @@ def write_yaml_safe(path: Path, data: dict[str, Any]) -> None:
 
 
 def get_cache_path(base_dir: Path, *path_parts: str) -> Path:
-    """Get a path within the cache directory.
+    """Get a path within the cache directory (``<base_dir>/.vibe/cache``).
 
     Args:
         base_dir: Base directory for cache
@@ -140,9 +140,9 @@ def get_cache_path(base_dir: Path, *path_parts: str) -> Path:
     Returns:
         Path within cache directory
     """
-    from vibesop.constants import CacheSettings, FileSystemSettings
+    from vibesop.constants import FileSystemSettings
 
-    cache_dir = base_dir / FileSystemSettings.CONFIG_DIR / CacheSettings.DEFAULT_CACHE_DIR
+    cache_dir = base_dir / FileSystemSettings.CONFIG_DIR / FileSystemSettings.CACHE_DIR
     return cache_dir.joinpath(*path_parts)
 
 

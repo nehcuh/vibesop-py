@@ -8,6 +8,7 @@ The goal is to have ONE canonical tokenizer that serves all matchers.
 """
 
 import re
+import warnings
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Protocol
@@ -208,6 +209,12 @@ class CachedTokenizer:
     """
 
     def __init__(self, config: TokenizerConfig | None = None):
+        warnings.warn(
+            "CachedTokenizer is deprecated and scheduled for removal in 9.0; "
+            "use tokenize() directly.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         self._config = config or TokenizerConfig()
         self._cache: dict[str, list[str]] = {}
 

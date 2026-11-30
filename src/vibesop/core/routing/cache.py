@@ -13,6 +13,7 @@ import contextlib
 import hashlib
 import json
 import time
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -79,9 +80,15 @@ class CacheManager:
         cache_dir: str | Path | None = None,
         memory_cache_max_size: int = 500,
     ) -> None:
+        warnings.warn(
+            "CacheManager is deprecated and scheduled for removal in 9.0; "
+            "use TriageCache for persistent cross-process routing cache.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         if cache_dir is None:
             base_dir = Path.cwd()
-            cache_dir = base_dir / ".vibe" / CacheSettings.DEFAULT_CACHE_DIR
+            cache_dir = base_dir / CacheSettings.DEFAULT_CACHE_DIR
 
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
