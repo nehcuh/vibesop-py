@@ -311,23 +311,9 @@ def _get_ai_triage_skip_reason(router: RoutingCore) -> str:
 
 
 def _tokenize_query(query: str) -> set[str]:
-    import re
+    from vibesop.core.matching.tokenizers import tokenize_cjk_bigrams
 
-    tokens: set[str] = set()
-    # English words
-    for word in re.findall(r"[a-zA-Z]{2,}", query.lower()):
-        tokens.add(word)
-    # CJK bigrams over contiguous CJK runs (e.g. "提交代码" → {提交, 交代, 代码}).
-    # Single-char tokenization made Jaccard overlap near-noise for CJK queries
-    # ("提交代码" vs "提交PR" shared most chars); bigrams restore selectivity.
-    # A lone CJK char keeps its unigram so single-char queries still match.
-    for run in re.findall(r"[一-鿿]+", query):
-        if len(run) == 1:
-            tokens.add(run)
-        else:
-            for i in range(len(run) - 1):
-                tokens.add(run[i : i + 2])
-    return tokens
+    return set(tokenize_cjk_bigrams(query, min_latin_len=2))
 
 
 def _compute_index_score(  # pyright: ignore[reportUnusedFunction]

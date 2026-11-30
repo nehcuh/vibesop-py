@@ -10,7 +10,6 @@ This module provides production-ready implementations of the IMatcher protocol:
 from __future__ import annotations
 
 import collections
-import math
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -28,7 +27,7 @@ from vibesop.core.matching.idf import (
 )
 from vibesop.core.matching.similarity import SimilarityCalculator
 from vibesop.core.matching.tfidf import TFIDFCalculator
-from vibesop.core.matching.tokenizers import TokenizerConfig, tokenize
+from vibesop.core.matching.tokenizers import TokenizerConfig, tokenize, tokenize_cjk_bigrams
 
 if TYPE_CHECKING:
     from vibesop.core.types import (
@@ -392,27 +391,10 @@ class KeywordMatcher:
         return list(query_tokens & candidate_tokens)
 
     def warm_up(self, candidates: list[SkillCandidateDict]) -> None:
-        # Explicit reset semantics: rebuild the pool-level IDF table from
-        # whatever pool is given — an unusable pool resets to None, returning
-        # the matcher to the legacy (unwarmed) formula — and always drop
-        # cached results computed against the previous pool. IDFTable
-        # normalizes by the pool's own maximum, so on tiny pools even the
-        # rarest (df=1) token cannot reach keyword_anchor_idf_min (N=1 →
-        # 0.59, N=7 → 0.775, all < 0.78). find_anchors would return [] for
-        # every query and _score_evidence would cap every score at
-        # keyword_anchor_cap below min_confidence, so the keyword layer goes
-        # dead exactly when a pinned/isolated universe (benchmarks, hermetic
-        # routing tests, orchestrate candidate subsets) needs it. Guard on
-        # reachability of the anchor floor — the max df=1 weight
-        # (ln((N+1)/2)+1)/(ln(N+1)+1) ≥ keyword_anchor_idf_min, i.e. N ≥ 8
-        # at the default 0.78 — instead of a raw doc count (2026-10-27
-        # adversarial panel lane A + kimi re-review lane 2: a count-only
-        # `>= 2` guard left N=2..7 pools degenerate).
-        n = len(candidates)
-        floor_reachable = (
-            (math.log((n + 1) / 2) + 1.0) / (math.log(n + 1) + 1.0)
-        ) >= self._config.keyword_anchor_idf_min
-        self._idf = IDFTable.build(candidates) if n >= 2 and floor_reachable else None
+        # Explicit reset semantics: rebuild the pool-level IDF table via the
+        # canonical reachability guard (returns None on degenerate/tiny pools
+        # where df=1 cannot reach keyword_anchor_idf_min) and drop stale cache.
+        self._idf = IDFTable.build_for_anchor_gate(candidates, self._config.keyword_anchor_idf_min)
         self._cache.clear()
 
     def get_capabilities(self) -> MatcherCapabilitiesDict:
@@ -460,13 +442,10 @@ class TFIDFMatcher:
             }
         else:
             self._candidate_vectors = {}
-        # Pool-level IDF for the anchor gate (shares the candidate-token
-        # definition with KeywordMatcher so both matchers gate identically).
-        # Skip degenerate pools (<2 docs): every token would get w=1.0,
-        # making every hit an "anchor" and the gate a no-op — worse, score()'s
-        # single-candidate fit would leave that table behind and neuter the
-        # gate for subsequent real match() calls (gate14 claude nit).
-        self._idf = IDFTable.build(candidates) if len(candidates) >= 2 else None
+        # Pool-level IDF for the anchor gate via the shared reachability guard
+        # (matches KeywordMatcher.warm_up so small pools N=2..7 don't silently
+        # drop all TF-IDF matches when df=1 cannot reach keyword_anchor_idf_min).
+        self._idf = IDFTable.build_for_anchor_gate(candidates, self._config.keyword_anchor_idf_min)
         self._fitted = True
 
     def match(
@@ -894,9 +873,7 @@ class LevenshteinMatcher:
         return 1.0 - (distance / max_len)
 
     def _tokenize(self, text: str) -> list[str]:
-        import re
-
-        return [t.lower() for t in re.findall(r"[a-zA-Z0-9\u4e00-\u9fff]+", text) if len(t) > 1]
+        return tokenize_cjk_bigrams(text, min_latin_len=2)
 
     def _candidate_tokens(self, candidate: SkillCandidateDict) -> list[str]:
         tokens: set[str] = set()

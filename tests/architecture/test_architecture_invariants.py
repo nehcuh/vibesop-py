@@ -536,3 +536,81 @@ class TestCandidateDiscoveryAndSafetyInvariants:
                 check=False,
             )
             assert proc.returncode == 0, f"Fresh import of {mod} failed:\n{proc.stderr}"
+
+
+class TestMatcherIdfAndTokenizerInvariants:
+    """Batch 10 (T10): KeywordMatcher and TFIDFMatcher must share
+    IDFTable.build_for_anchor_gate; LevenshteinMatcher and _layers._tokenize_query
+    must delegate to canonical tokenize_cjk_bigrams."""
+
+    def test_matchers_share_idf_anchor_gate_builder_and_support_small_pools(self) -> None:
+        from vibesop.core.matching.strategies import TFIDFMatcher
+
+        strat_path = SRC_ROOT / "core" / "matching" / "strategies.py"
+        tree = ast.parse(strat_path.read_text(encoding="utf-8"), filename=str(strat_path))
+        direct_build_calls = [
+            n.lineno
+            for n in ast.walk(tree)
+            if isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Attribute)
+            and n.func.attr == "build"
+            and isinstance(n.func.value, ast.Name)
+            and n.func.value.id == "IDFTable"
+        ]
+        assert not direct_build_calls, (
+            f"strategies.py must use IDFTable.build_for_anchor_gate(), "
+            f"found direct IDFTable.build() at lines {direct_build_calls}"
+        )
+
+        # Small pool (N=4 < 8): TFIDFMatcher must not silently zero out matches
+        candidates = [
+            {
+                "id": "custom/sql-deadlock",
+                "name": "sql-deadlock",
+                "description": "Diagnose PostgreSQL transaction deadlock and lock contention",
+                "keywords": ["postgresql", "deadlock", "lock", "transaction"],
+            },
+            {
+                "id": "custom/css-layout",
+                "name": "css-layout",
+                "description": "Fix flexbox grid styling issues",
+                "keywords": ["css", "flexbox", "grid"],
+            },
+            {
+                "id": "custom/docker-build",
+                "name": "docker-build",
+                "description": "Optimize container multi-stage image layers",
+                "keywords": ["docker", "container", "dockerfile"],
+            },
+            {
+                "id": "custom/k8s-helm",
+                "name": "k8s-helm",
+                "description": "Deploy helm charts on kubernetes clusters",
+                "keywords": ["kubernetes", "helm", "k8s"],
+            },
+        ]
+        matcher = TFIDFMatcher()
+        matcher.fit(candidates)
+        assert matcher._idf is None
+        matches = matcher.match("diagnose postgresql transaction deadlock", candidates)
+        assert matches and matches[0].skill_id == "custom/sql-deadlock"
+
+    def test_levenshtein_and_index_layer_share_cjk_bigram_tokenizer(self) -> None:
+        from vibesop.core.matching.strategies import LevenshteinMatcher
+        from vibesop.core.routing._layers import _tokenize_query
+
+        for rel in ("core/matching/strategies.py", "core/routing/_layers.py"):
+            imports = _imported_from(SRC_ROOT / rel)
+            assert ("vibesop.core.matching.tokenizers", "tokenize_cjk_bigrams") in imports, (
+                f"{rel} must import canonical tokenize_cjk_bigrams"
+            )
+
+        lev = LevenshteinMatcher()
+        tokens = lev._tokenize("帮我排查数据库死锁问题")
+        assert "数据" in tokens and "死锁" in tokens
+        assert "帮我排查数据库死锁问题" not in tokens
+
+        idx_tokens = _tokenize_query("升级 http2 和 k8s_v2 架构")
+        assert "http2" in idx_tokens
+        assert "k8s_v2" in idx_tokens
+        assert "升级" in idx_tokens and "架构" in idx_tokens

@@ -233,6 +233,30 @@ class CachedTokenizer:
         return len(self._cache)
 
 
+_LATIN_ALNUM_RE = re.compile(r"[a-z0-9_]+")
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
+
+
+def tokenize_cjk_bigrams(text: str, *, min_latin_len: int = 2) -> list[str]:
+    """Canonical Latin/alphanumeric + overlapping CJK-bigram tokenizer.
+
+    Preserves alphanumeric/underscore technical terms (e.g. ``http2``, ``k8s``,
+    ``v2``, ``snake_case``) even when adjacent to CJK, and splits contiguous CJK
+    runs into overlapping 2-character bigrams (keeping lone CJK chars as unigrams).
+    Shared by ``LevenshteinMatcher._tokenize`` and ``_layers._tokenize_query``.
+    """
+    if not text:
+        return []
+    lowered = text.lower()
+    tokens: list[str] = [w for w in _LATIN_ALNUM_RE.findall(lowered) if len(w) >= min_latin_len]
+    for run in _CJK_RUN_RE.findall(lowered):
+        if len(run) == 1:
+            tokens.append(run)
+        else:
+            tokens.extend(run[i : i + 2] for i in range(len(run) - 1))
+    return tokens
+
+
 # Convenience exports
 __all__ = [
     "DEFAULT_STOP_WORDS",
@@ -240,4 +264,5 @@ __all__ = [
     "TokenizerConfig",
     "TokenizerMode",
     "tokenize",
+    "tokenize_cjk_bigrams",
 ]

@@ -399,6 +399,29 @@ class IDFTable:
         self._doc_freq = doc_freq
         self._max = math.log(n_docs + 1) + 1.0
 
+    @staticmethod
+    def is_anchor_floor_reachable(n_docs: int, anchor_min: float) -> bool:
+        """Return True iff a df=1 token in a pool of *n_docs* can reach *anchor_min*.
+
+        IDF weights are normalized by the pool's own maximum, so on small pools
+        (e.g. N=2..7 at default anchor_min=0.78) even the rarest df=1 token
+        cannot reach ``anchor_min``, which would cause anchor gating to drop
+        every match. Shared by KeywordMatcher and TFIDFMatcher.
+        """
+        if n_docs < 2:
+            return False
+        max_df1_weight = (math.log((n_docs + 1) / 2) + 1.0) / (math.log(n_docs + 1) + 1.0)
+        return max_df1_weight >= anchor_min
+
+    @classmethod
+    def build_for_anchor_gate(
+        cls, candidates: list[dict[str, Any]], anchor_min: float
+    ) -> IDFTable | None:
+        """Build an IDFTable for anchor gating, or None when the pool is too small."""
+        if not cls.is_anchor_floor_reachable(len(candidates), anchor_min):
+            return None
+        return cls.build(candidates)
+
     @classmethod
     def build(cls, candidates: list[dict[str, Any]]) -> IDFTable:
         doc_freq: dict[str, int] = {}
