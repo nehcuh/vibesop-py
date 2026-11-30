@@ -39,8 +39,8 @@
 | Review 3 | 独立子 Agent 审查（Batch 7–9） | `bc2e9fc7` | ✅ 已闭环 | 1×P0 + 5×P1 + 6×P2 | ✅ 全部吸收修复（symlink/祖先目录/`enable_external=False` 审计绕过封堵、`VIBE_AI_TRIAGE_ENABLED=0` 隔离、`routing_config.setter` 同步熔断器/embedding/清缓存、单飞 embedding 缓存与 monkeypatch 兼容、动态 `EXTERNAL_PATHS`、全仓去除 `_cosine` 重复、AST 守卫升级） | REQUEST_CHANGES → 已全部修复 |
 | Batch 10 | T10: 修复 `TFIDFMatcher` 小池守卫 & `LevenshteinMatcher` / `_layers` 中文分词收敛 | `7c0d5729` | ✅ 完成 | B16 | ✅ 在 `TFIDFMatcher.fit()` 恢复裸 `IDFTable.build()` 被 `TestMatcherIdfAndTokenizerInvariants` 拦住 | — |
 | Batch 11 | T11: 统一 `ROLE_DEFAULT_SKILLS`、`extract_first_json_object` 与 `ClassifierAgent` 复用分析器 | `bd6a1176` | ✅ 完成 | B17 | ✅ 在 `semantic_intent_analyzer.py` 重定义 `_ROLE_SKILL_HINTS` 被 `TestOrchestrationSingleSourceInvariants` 拦住 | — |
-| Batch 12 | T12: `TriageCircuitBreaker` 跨进程持久化（`.vibe/triage_breaker.json` + 锁 + 原子写） | pending | ✅ 完成 | B18 | ✅ 移除 `TriageService` 传入的 `storage_dir` 被 `TestCircuitBreakerPersistenceInvariants` 拦住 | — |
-| Review 4 | 独立子 Agent 审查（Batch 10–12） | — | ⏳ pending | — | — | — |
+| Batch 12 | T12: `TriageCircuitBreaker` 跨进程持久化（`.vibe/triage_breaker.json` + 锁 + 原子写） | `5360c01a` | ✅ 完成 | B18 | ✅ 移除 `TriageService` 传入的 `storage_dir` 被 `TestCircuitBreakerPersistenceInvariants` 拦住 | — |
+| Review 4 | 独立子 Agent 审查（Batch 10–12） | pending | ✅ 已闭环 | 6×P1 + 5×P2 | ✅ 全部吸收修复（`HALF_OPEN` 单探针租约防雪崩、有界重试锁防丢计数与防重入、`is_open()` 只读、删文件重置、`.json.lock` 命名、`extract_first_json_object` 平衡扫描围栏、`_parse_step_response` 与 `collaboration_protocol` 统一、`snake_case` 复合+拆词与多语种分词、`IntentAnalysis.to_dict` 深拷贝、AST 守卫加固） | REQUEST_CHANGES → 已全部修复 |
 | Batch 13 | T13: 统一候选搜索文本投影 + 修复 `--json --minimal` stdout 污染 | — | ⏳ pending | — | — | — |
 | Batch 14 | T14: 治理 `core/exceptions.py` 内置异常遮蔽与 `__all__` 规范 | — | ⏳ pending | — | — | — |
 | Batch 15 | T15: 文档同步 + 权威「做什么用哪个」表 + `AGENTS.md`/`CLAUDE.md` + 3 场景 Agent 实测 | — | ⏳ pending | — | — | — |

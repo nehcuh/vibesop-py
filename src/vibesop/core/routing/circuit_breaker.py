@@ -10,8 +10,10 @@ When open, AI Triage fast-fails and falls through to the matcher pipeline.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
+import math
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -19,10 +21,20 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from vibesop.utils.atomic_writer import AtomicWriteError
+from vibesop.utils.atomic_writer import write_text as atomic_write_text
+from vibesop.utils.file_lock import CouldNotLock, cross_process_lock
+
 logger = logging.getLogger(__name__)
 
 _BREAKER_SCHEMA_VERSION = 1
 _MAX_BACKWARD_CLOCK_SKEW_SECONDS = 5.0
+_LOCK_RETRY_ATTEMPTS = 4
+_LOCK_RETRY_SLEEP_SECONDS = 0.015
+
+
+def _is_finite_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 class CircuitState(Enum):
@@ -40,7 +52,8 @@ class TriageCircuitBreaker:
 
     When ``storage_dir`` is provided (e.g. ``.vibe/``), state is persisted
     atomically in ``triage_breaker.json`` under an advisory cross-process lock
-    so repeated CLI/Hook invocations share failure counts and cooldown windows.
+    (``triage_breaker.json.lock``) so repeated CLI/Hook invocations share
+    failure counts, cooldown windows, and single-probe ``HALF_OPEN`` leases.
     All disk IO is fail-open and never breaks routing.
     """
 
@@ -55,6 +68,7 @@ class TriageCircuitBreaker:
     _consecutive_failures: int = field(default=0, repr=False)
     _last_failure_time: float | None = field(default=None, repr=False)
     _last_failure_epoch: float | None = field(default=None, repr=False)
+    _half_open_probe_epoch: float | None = field(default=None, repr=False)
     _latencies_ms: deque[float] = field(default_factory=lambda: deque(maxlen=10), repr=False)
     _last_trip_reason: str | None = field(default=None, repr=False)
 
@@ -72,9 +86,30 @@ class TriageCircuitBreaker:
 
     @property
     def _lock_path(self) -> Path | None:
-        if self.storage_dir is None:
+        state_path = self._state_path
+        if state_path is None:
             return None
-        return Path(self.storage_dir) / "triage_breaker.lock"
+        # Follows file_lock.py gate44 naming convention: "<target>.lock".
+        return state_path.with_name(state_path.name + ".lock")
+
+    def _reset_in_memory_state(self) -> None:
+        self._state = CircuitState.CLOSED
+        self._consecutive_failures = 0
+        self._last_failure_time = None
+        self._last_failure_epoch = None
+        self._half_open_probe_epoch = None
+        self._last_trip_reason = None
+        self._latencies_ms.clear()
+
+    def _snapshot(self) -> tuple[Any, ...]:
+        return (
+            self._state.value,
+            self._consecutive_failures,
+            self._last_failure_epoch,
+            self._half_open_probe_epoch,
+            self._last_trip_reason,
+            tuple(self._latencies_ms),
+        )
 
     def _load_state_fail_open(self) -> None:
         """Load persisted breaker state from disk, ignoring any IO or parse errors."""
@@ -83,6 +118,9 @@ class TriageCircuitBreaker:
             return
         try:
             if not state_path.exists():
+                # Clean reset: if an operator deleted triage_breaker.json,
+                # drop stale in-memory state instead of resurrecting it.
+                self._reset_in_memory_state()
                 return
             data = json.loads(state_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError, UnicodeDecodeError):
@@ -93,17 +131,20 @@ class TriageCircuitBreaker:
             self._state = CircuitState(str(data.get("state", CircuitState.CLOSED.value)))
         except ValueError:
             self._state = CircuitState.CLOSED
-        try:
-            self._consecutive_failures = max(0, int(data.get("consecutive_failures", 0)))
-        except (TypeError, ValueError):
+        raw_failures = data.get("consecutive_failures", 0)
+        if isinstance(raw_failures, int) and not isinstance(raw_failures, bool):
+            self._consecutive_failures = max(0, raw_failures)
+        else:
             self._consecutive_failures = 0
         raw_epoch = data.get("last_failure_epoch")
-        self._last_failure_epoch = float(raw_epoch) if isinstance(raw_epoch, (int, float)) else None
+        self._last_failure_epoch = float(raw_epoch) if _is_finite_number(raw_epoch) else None
+        raw_probe = data.get("half_open_probe_epoch")
+        self._half_open_probe_epoch = float(raw_probe) if _is_finite_number(raw_probe) else None
         raw_reason = data.get("last_trip_reason")
         self._last_trip_reason = str(raw_reason) if isinstance(raw_reason, str) else None
         raw_latencies = data.get("latencies_ms")
         if isinstance(raw_latencies, list):
-            valid = [float(x) for x in raw_latencies if isinstance(x, (int, float))]
+            valid = [float(x) for x in raw_latencies if _is_finite_number(x)]
             self._latencies_ms = deque(valid, maxlen=max(1, self.latency_window_size))
 
     def _save_state_fail_open(self) -> None:
@@ -111,9 +152,6 @@ class TriageCircuitBreaker:
         state_path = self._state_path
         if state_path is None:
             return
-        from vibesop.utils.atomic_writer import AtomicWriteError
-        from vibesop.utils.atomic_writer import write_text as atomic_write_text
-
         try:
             payload = json.dumps(
                 {
@@ -121,6 +159,7 @@ class TriageCircuitBreaker:
                     "state": self._state.value,
                     "consecutive_failures": self._consecutive_failures,
                     "last_failure_epoch": self._last_failure_epoch,
+                    "half_open_probe_epoch": self._half_open_probe_epoch,
                     "last_trip_reason": self._last_trip_reason,
                     "latencies_ms": list(self._latencies_ms),
                 },
@@ -131,21 +170,45 @@ class TriageCircuitBreaker:
             logger.debug("Circuit breaker state persist skipped: %s", e)
 
     def _with_persisted_lock(self, fn: Any) -> Any:
-        """Run *fn()* with cross-process lock + reload/save when storage_dir is set."""
-        lock_path = self._lock_path
-        if lock_path is None:
-            return fn()
-        try:
-            from vibesop.utils.file_lock import cross_process_lock
+        """Run *fn()* with bounded-retry cross-process lock and dirty-checked save.
 
-            with cross_process_lock(lock_path, blocking=False):
-                self._load_state_fail_open()
-                result = fn()
-                self._save_state_fail_open()
-                return result
-        except Exception as e:
-            logger.debug("Circuit breaker lock unavailable (fail-open): %s", e)
+        Only lock-acquisition ``(CouldNotLock, OSError)`` errors degrade to
+        in-memory execution; ``fn()`` is guaranteed to execute at most once.
+        """
+        lock_path = self._lock_path
+        if lock_path is None or not self.enabled:
             return fn()
+        for attempt in range(_LOCK_RETRY_ATTEMPTS):
+            try:
+                lock_cm = cross_process_lock(lock_path, blocking=False)
+                lock_cm.__enter__()
+            except (CouldNotLock, OSError) as e:
+                if attempt + 1 < _LOCK_RETRY_ATTEMPTS:
+                    time.sleep(_LOCK_RETRY_SLEEP_SECONDS)
+                    continue
+                logger.debug("Circuit breaker lock unavailable (fail-open): %s", e)
+                return fn()
+            try:
+                self._load_state_fail_open()
+                before = self._snapshot()
+                result = fn()
+                if self._snapshot() != before:
+                    self._save_state_fail_open()
+                return result
+            finally:
+                with contextlib.suppress(OSError):
+                    lock_cm.__exit__(None, None, None)
+        return fn()
+
+    def _probe_lease_active(self) -> bool:
+        """Return True if another process holds an active HALF_OPEN probe lease."""
+        if self.storage_dir is None or self._half_open_probe_epoch is None:
+            return False
+        now = time.time()
+        if self._half_open_probe_epoch > now + _MAX_BACKWARD_CLOCK_SKEW_SECONDS:
+            return False
+        lease_seconds = max(10.0, float(self.cooldown_seconds))
+        return max(0.0, now - self._half_open_probe_epoch) < lease_seconds
 
     def _cooldown_elapsed(self) -> tuple[bool, float]:
         """Return ``(elapsed_ok, elapsed_seconds)`` using wall-clock when persisted."""
@@ -162,6 +225,19 @@ class TriageCircuitBreaker:
             return True, float(self.cooldown_seconds)
         elapsed = time.monotonic() - self._last_failure_time
         return elapsed >= self.cooldown_seconds, elapsed
+
+    def is_open(self) -> bool:
+        """Side-effect-free check: True when enabled and blocking calls right now."""
+        if not self.enabled:
+            return False
+        if self.storage_dir is not None:
+            self._load_state_fail_open()
+        if self._state == CircuitState.OPEN:
+            elapsed_ok, _ = self._cooldown_elapsed()
+            return not elapsed_ok
+        if self._state == CircuitState.HALF_OPEN:
+            return self._probe_lease_active()
+        return False
 
     def can_execute(self) -> bool:
         """Check whether the next AI Triage call is allowed."""
@@ -183,16 +259,22 @@ class TriageCircuitBreaker:
                 )
                 if self.storage_dir is not None:
 
-                    def _transition_half_open() -> bool:
-                        if self._state != CircuitState.OPEN:
+                    def _claim_half_open_probe() -> bool:
+                        if self._state == CircuitState.CLOSED:
+                            return True
+                        if self._state == CircuitState.HALF_OPEN:
+                            if self._probe_lease_active():
+                                return False
+                            self._half_open_probe_epoch = time.time()
                             return True
                         ok, _ = self._cooldown_elapsed()
                         if ok:
                             self._state = CircuitState.HALF_OPEN
+                            self._half_open_probe_epoch = time.time()
                             return True
                         return False
 
-                    return bool(self._with_persisted_lock(_transition_half_open))
+                    return bool(self._with_persisted_lock(_claim_half_open_probe))
                 self._state = CircuitState.HALF_OPEN
                 return True
             logger.debug(
@@ -202,7 +284,28 @@ class TriageCircuitBreaker:
             )
             return False
 
-        # HALF_OPEN: allow probe call
+        # HALF_OPEN: in persisted mode, allow only one active probe lease at a time
+        # so concurrent processes do not thundering-herd a failing LLM.
+        if self.storage_dir is not None:
+
+            def _check_or_claim_probe() -> bool:
+                if self._state == CircuitState.CLOSED:
+                    return True
+                if self._state == CircuitState.OPEN:
+                    ok, _ = self._cooldown_elapsed()
+                    if not ok:
+                        return False
+                    self._state = CircuitState.HALF_OPEN
+                    self._half_open_probe_epoch = time.time()
+                    return True
+                if self._probe_lease_active():
+                    return False
+                self._half_open_probe_epoch = time.time()
+                return True
+
+            return bool(self._with_persisted_lock(_check_or_claim_probe))
+
+        # In-memory HALF_OPEN: allow probe call
         return True
 
     def record_success(self, latency_ms: float) -> None:
@@ -217,6 +320,7 @@ class TriageCircuitBreaker:
                 self._state = CircuitState.CLOSED
                 self._last_failure_time = None
                 self._last_failure_epoch = None
+                self._half_open_probe_epoch = None
                 self._last_trip_reason = None
 
         self._with_persisted_lock(_apply)
@@ -256,10 +360,13 @@ class TriageCircuitBreaker:
         self._state = CircuitState.OPEN
         self._last_failure_time = time.monotonic()
         self._last_failure_epoch = time.time()
+        self._half_open_probe_epoch = None
         self._last_trip_reason = reason
 
     def check_latency(self) -> bool:
         """Return True if recent average latency is within threshold."""
+        if self.storage_dir is not None:
+            self._load_state_fail_open()
         if not self._latencies_ms:
             return True
         avg_latency = sum(self._latencies_ms) / len(self._latencies_ms)
@@ -267,6 +374,8 @@ class TriageCircuitBreaker:
 
     def maybe_trip_on_latency(self) -> None:
         """Trip the circuit if recent average latency exceeds threshold."""
+        if not self.enabled:
+            return
 
         def _apply() -> None:
             if not self.enabled or self._state != CircuitState.CLOSED:
@@ -281,10 +390,14 @@ class TriageCircuitBreaker:
 
     @property
     def state(self) -> str:
+        if self.storage_dir is not None:
+            self._load_state_fail_open()
         return self._state.value
 
     def get_stats(self) -> dict[str, Any]:
         """Get circuit breaker statistics."""
+        if self.storage_dir is not None:
+            self._load_state_fail_open()
         return {
             "state": self._state.value,
             "enabled": self.enabled,

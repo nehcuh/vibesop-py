@@ -759,12 +759,12 @@ class IntentAnalysis(BaseModel):
     def to_dict(self) -> dict[str, Any]:
         return {
             "complexity": self.complexity,
-            "facets": self.facets,
+            "facets": list(self.facets),
             "squad_needed": self.squad_needed,
-            "suggested_roles": self.suggested_roles,
+            "suggested_roles": list(self.suggested_roles),
             "collaboration_protocol": self.collaboration_protocol,
-            "per_agent_skills": self.per_agent_skills,
-            "handoff_points": self.handoff_points,
+            "per_agent_skills": {k: list(v) for k, v in self.per_agent_skills.items()},
+            "handoff_points": list(self.handoff_points),
             "confidence": self.confidence,
             "reasoning": self.reasoning,
         }

@@ -156,6 +156,7 @@ class ClassifierAgent:
         semantic_analyzer: SemanticIntentAnalyzer | None = None,
     ) -> None:
         self._llm = llm_client
+        self._owns_semantic_analyzer = semantic_analyzer is None
         self._semantic_analyzer = semantic_analyzer or SemanticIntentAnalyzer(llm_client=llm_client)
 
     def _get_intent_analysis(
@@ -166,6 +167,9 @@ class ClassifierAgent:
         """Return precomputed IntentAnalysis or analyze using the cached analyzer."""
         if intent_analysis is not None:
             return intent_analysis
+        if self._owns_semantic_analyzer and self._semantic_analyzer._llm is not self._llm:
+            self._semantic_analyzer._llm = self._llm
+            self._semantic_analyzer._cache.clear()
         return self._semantic_analyzer.analyze(query)
 
     def classify(
@@ -530,12 +534,14 @@ class ClassifierAgent:
 
     def _parse_step_response(self, content: str) -> dict[str, Any]:
         """Parse the per-step LLM response into a dict."""
-        try:
-            data = json.loads(content)
-            if isinstance(data, dict):
-                return data
-        except (json.JSONDecodeError, ValueError):
-            pass
+        json_str = extract_first_json_object(content)
+        if json_str:
+            try:
+                data = json.loads(json_str)
+                if isinstance(data, dict):
+                    return data
+            except (json.JSONDecodeError, ValueError):
+                pass
         # Best-effort fallback: treat the first token as a role name
         first_token = content.strip().split()[0] if content.strip() else ""
         if first_token:

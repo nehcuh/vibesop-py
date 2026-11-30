@@ -13,40 +13,19 @@ from __future__ import annotations
 
 import re
 
-# Matches a ```json (or bare ```) fence and captures the JSON inside.
-# Non-greedy .* with re.DOTALL stops at the closing fence.
-_CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?)\s*```", re.DOTALL)
+# Matches a ```json (or bare ```) markdown fence block.
+_CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL)
 
 
-def extract_first_json_object(content: str) -> str | None:
-    """Return the first balanced ``{...}`` JSON object found in *content*.
-
-    Preference order:
-    1. A ```` ```json ... ``` ```` markdown fence (captures its contents).
-    2. The first ``{`` tracked by brace depth to its matching ``}`` — this
-       correctly spans nested objects/arrays that a ``[^{}]`` regex would
-       truncate.
-
-    Returns ``None`` if no balanced object is found. The result is **not**
-    validated as JSON — callers should ``json.loads`` it and handle parse
-    errors.
-    """
-    fence_match = _CODE_FENCE_RE.search(content)
-    if fence_match:
-        return fence_match.group(1)
-
-    start = content.find("{")
+def _scan_balanced_object(text: str) -> str | None:
+    """Find the first string-aware balanced ``{...}`` object in *text*."""
+    start = text.find("{")
     if start == -1:
         return None
-
-    # Walk braces with string awareness: a `{`/`}` inside a JSON string
-    # literal must NOT affect depth. Without this, `{"name": "}"}` truncates
-    # at the inner `}` (the depth tracker sees it and returns early). Track
-    # in-string state and honour backslash escapes.
     depth = 0
     in_string = False
     escaped = False
-    for i, ch in enumerate(content[start:], start):
+    for i, ch in enumerate(text[start:], start):
         if in_string:
             if escaped:
                 escaped = False
@@ -61,5 +40,27 @@ def extract_first_json_object(content: str) -> str | None:
         elif ch == "}":
             depth -= 1
             if depth == 0:
-                return content[start : i + 1]
+                return text[start : i + 1]
     return None
+
+
+def extract_first_json_object(content: str) -> str | None:
+    """Return the first balanced ``{...}`` JSON object found in *content*.
+
+    Preference order:
+    1. A balanced ``{...}`` object inside a ```` ```json ... ``` ```` fence
+       (scanned with string-aware brace tracking so trailing comments, multiple
+       objects, or non-JSON fences never corrupt extraction).
+    2. The first balanced ``{...}`` tracked by string-aware brace depth in
+       *content* (handles prose-wrapped JSON and JSON strings containing
+       triple backticks).
+
+    Returns ``None`` if no balanced object is found. The result is **not**
+    validated as JSON — callers should ``json.loads`` it and handle parse
+    errors.
+    """
+    for fence_match in _CODE_FENCE_RE.finditer(content):
+        candidate = _scan_balanced_object(fence_match.group(1))
+        if candidate is not None:
+            return candidate
+    return _scan_balanced_object(content)

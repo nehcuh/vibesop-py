@@ -228,10 +228,9 @@ class ReviewGateProtocol(CollaborationProtocol):
         target_role: str,
         content: str,
     ) -> ReviewVerdict:
-        import re
+        from vibesop.utils.json_extract import extract_first_json_object
 
-        code_match = re.search(r"```(?:json)?\s*(\{.*?})\s*```", content, re.DOTALL)
-        json_str = code_match.group(1) if code_match else content
+        json_str = extract_first_json_object(content) or content
 
         try:
             data = json.loads(json_str)
@@ -318,10 +317,9 @@ class DebateProtocol(CollaborationProtocol):
         target_role: str,
         content: str,
     ) -> ReviewVerdict:
-        import re
+        from vibesop.utils.json_extract import extract_first_json_object
 
-        code_match = re.search(r"```(?:json)?\s*(\{.*?})\s*```", content, re.DOTALL)
-        json_str = code_match.group(1) if code_match else content
+        json_str = extract_first_json_object(content) or content
 
         try:
             data = json.loads(json_str)

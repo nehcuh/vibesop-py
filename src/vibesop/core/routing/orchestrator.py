@@ -277,8 +277,16 @@ class Orchestrator:
             )
             from vibesop.core.models import ClassifierResult, WorkflowPattern
             from vibesop.core.orchestration.classifier import ClassifierAgent
+            from vibesop.core.orchestration.semantic_intent_analyzer import SemanticIntentAnalyzer
 
-            classifier = ClassifierAgent(llm_client=resolved_llm)
+            analyzer = getattr(self, "_semantic_analyzer", None)
+            if analyzer is None:
+                analyzer = SemanticIntentAnalyzer(llm_client=resolved_llm)
+                self._semantic_analyzer = analyzer
+            elif analyzer._llm is not resolved_llm:
+                analyzer._llm = resolved_llm
+                analyzer._cache.clear()
+            classifier = ClassifierAgent(llm_client=resolved_llm, semantic_analyzer=analyzer)
             classification = classifier.classify(query, sub_tasks)
 
             # Check for explicit overrides from CLI (e.g. --pattern fan_out --verify)

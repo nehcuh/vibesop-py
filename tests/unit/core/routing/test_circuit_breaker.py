@@ -371,3 +371,77 @@ class TestTriageCircuitBreakerPersistence:
         cb = TriageCircuitBreaker(storage_dir=tmp_path)
         assert cb.state == "closed"
         assert cb.can_execute() is True
+
+    def test_half_open_probe_lease_prevents_multi_process_thundering_herd(self, tmp_path) -> None:
+        with patch("vibesop.core.routing.circuit_breaker.time.time", return_value=1000.0):
+            cb1 = TriageCircuitBreaker(
+                failure_threshold=1, cooldown_seconds=60, storage_dir=tmp_path
+            )
+            cb1.record_failure(reason="503")
+            assert cb1.state == "open"
+
+        # Cooldown expires: process A claims the single HALF_OPEN probe lease;
+        # concurrent process B must be blocked until probe finishes or lease expires.
+        with patch("vibesop.core.routing.circuit_breaker.time.time", return_value=1070.0):
+            proc_a = TriageCircuitBreaker(
+                failure_threshold=1, cooldown_seconds=60, storage_dir=tmp_path
+            )
+            proc_b = TriageCircuitBreaker(
+                failure_threshold=1, cooldown_seconds=60, storage_dir=tmp_path
+            )
+            assert proc_a.can_execute() is True
+            assert proc_b.can_execute() is False
+            assert proc_b.is_open() is True
+
+        # If process A crashes without finishing, lease expiry self-heals
+        with patch("vibesop.core.routing.circuit_breaker.time.time", return_value=1200.0):
+            proc_c = TriageCircuitBreaker(
+                failure_threshold=1, cooldown_seconds=60, storage_dir=tmp_path
+            )
+            assert proc_c.can_execute() is True
+
+    def test_deleting_state_file_resets_long_lived_instance_and_reads_stay_fresh(
+        self, tmp_path
+    ) -> None:
+        long_lived = TriageCircuitBreaker(
+            failure_threshold=1, cooldown_seconds=60, storage_dir=tmp_path
+        )
+        sibling = TriageCircuitBreaker(
+            failure_threshold=1, cooldown_seconds=60, storage_dir=tmp_path
+        )
+        sibling.record_failure(latency_ms=800.0, reason="timeout")
+
+        # Long-lived instance observes sibling's state via state / get_stats / check_latency
+        assert long_lived.state == "open"
+        assert long_lived.get_stats()["state"] == "open"
+        assert long_lived.check_latency() is False
+
+        # Operator deletes triage_breaker.json -> clean reset (not resurrected)
+        (tmp_path / "triage_breaker.json").unlink()
+        assert long_lived.state == "closed"
+        assert long_lived.can_execute() is True
+        assert long_lived.get_stats()["consecutive_failures"] == 0
+
+    def test_is_open_is_side_effect_free_and_disabled_breaker_skips_disk_writes(
+        self, tmp_path
+    ) -> None:
+        with patch("vibesop.core.routing.circuit_breaker.time.time", return_value=1000.0):
+            cb = TriageCircuitBreaker(
+                failure_threshold=1, cooldown_seconds=60, storage_dir=tmp_path
+            )
+            cb.record_failure(reason="err")
+        # Even after cooldown elapses, is_open() must NOT mutate disk state to HALF_OPEN
+        with patch("vibesop.core.routing.circuit_breaker.time.time", return_value=1070.0):
+            assert cb.is_open() is False
+            assert cb.state == "open"
+
+        # Lock path follows "<target>.lock" convention
+        assert cb._lock_path == tmp_path / "triage_breaker.json.lock"
+
+        # Disabled breaker must not overwrite shared persisted breaker file
+        disabled = TriageCircuitBreaker(
+            enabled=False, failure_threshold=1, cooldown_seconds=60, storage_dir=tmp_path
+        )
+        disabled.record_success(latency_ms=10.0)
+        disabled.maybe_trip_on_latency()
+        assert cb.state == "open"

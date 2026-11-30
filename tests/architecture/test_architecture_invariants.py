@@ -544,7 +544,7 @@ class TestMatcherIdfAndTokenizerInvariants:
     must delegate to canonical tokenize_cjk_bigrams."""
 
     def test_matchers_share_idf_anchor_gate_builder_and_support_small_pools(self) -> None:
-        from vibesop.core.matching.strategies import TFIDFMatcher
+        from vibesop.core.matching.strategies import KeywordMatcher, TFIDFMatcher
 
         strat_path = SRC_ROOT / "core" / "matching" / "strategies.py"
         tree = ast.parse(strat_path.read_text(encoding="utf-8"), filename=str(strat_path))
@@ -554,15 +554,23 @@ class TestMatcherIdfAndTokenizerInvariants:
             if isinstance(n, ast.Call)
             and isinstance(n.func, ast.Attribute)
             and n.func.attr == "build"
-            and isinstance(n.func.value, ast.Name)
-            and n.func.value.id == "IDFTable"
+        ]
+        anchor_gate_calls = [
+            n.lineno
+            for n in ast.walk(tree)
+            if isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Attribute)
+            and n.func.attr == "build_for_anchor_gate"
         ]
         assert not direct_build_calls, (
             f"strategies.py must use IDFTable.build_for_anchor_gate(), "
-            f"found direct IDFTable.build() at lines {direct_build_calls}"
+            f"found direct .build() at lines {direct_build_calls}"
+        )
+        assert len(anchor_gate_calls) >= 2, (
+            "Both KeywordMatcher.warm_up and TFIDFMatcher.fit must call build_for_anchor_gate()"
         )
 
-        # Small pool (N=4 < 8): TFIDFMatcher must not silently zero out matches
+        # Small pool (N=4 < 8): both KeywordMatcher and TFIDFMatcher disable anchor IDF
         candidates = [
             {
                 "id": "custom/sql-deadlock",
@@ -589,11 +597,29 @@ class TestMatcherIdfAndTokenizerInvariants:
                 "keywords": ["kubernetes", "helm", "k8s"],
             },
         ]
-        matcher = TFIDFMatcher()
-        matcher.fit(candidates)
-        assert matcher._idf is None
-        matches = matcher.match("diagnose postgresql transaction deadlock", candidates)
+        kw = KeywordMatcher()
+        kw.warm_up(candidates)
+        assert kw._idf is None
+        tfidf = TFIDFMatcher()
+        tfidf.fit(candidates)
+        assert tfidf._idf is None
+        matches = tfidf.match("diagnose postgresql transaction deadlock", candidates)
         assert matches and matches[0].skill_id == "custom/sql-deadlock"
+
+        # Large enough pool (N=8): anchor IDF activates consistently on both matchers
+        pool8 = candidates + [
+            {
+                "id": f"custom/extra-{i}",
+                "name": f"extra-{i}",
+                "description": f"Extra skill {i}",
+                "keywords": [f"kw{i}"],
+            }
+            for i in range(4)
+        ]
+        kw.warm_up(pool8)
+        tfidf.fit(pool8)
+        assert kw._idf is not None
+        assert tfidf._idf is not None
 
     def test_levenshtein_and_index_layer_share_cjk_bigram_tokenizer(self) -> None:
         from vibesop.core.matching.strategies import LevenshteinMatcher
@@ -610,9 +636,16 @@ class TestMatcherIdfAndTokenizerInvariants:
         assert "数据" in tokens and "死锁" in tokens
         assert "帮我排查数据库死锁问题" not in tokens
 
+        # snake_case preserves compound + sub-parts; pure underscores rejected; multilingual works
+        snake_tokens = lev._tokenize("code_review ___ résumé テスト")
+        assert "code_review" in snake_tokens and "review" in snake_tokens
+        assert "___" not in snake_tokens
+        assert "résumé" in snake_tokens
+        assert "テス" in snake_tokens
+
         idx_tokens = _tokenize_query("升级 http2 和 k8s_v2 架构")
         assert "http2" in idx_tokens
-        assert "k8s_v2" in idx_tokens
+        assert "k8s_v2" in idx_tokens and "k8s" in idx_tokens
         assert "升级" in idx_tokens and "架构" in idx_tokens
 
 
@@ -621,46 +654,43 @@ class TestOrchestrationSingleSourceInvariants:
     LLM JSON extraction must use vibesop.utils.json_extract.extract_first_json_object,
     and ClassifierAgent must reuse SemanticIntentAnalyzer / accept precomputed IntentAnalysis."""
 
-    def test_role_default_skills_single_source_and_documenter_aligned(self) -> None:
+    def test_role_default_skills_single_source_and_all_roles_aligned(self) -> None:
         from vibesop.core.orchestration.semantic_intent_analyzer import SemanticIntentAnalyzer
         from vibesop.core.orchestration.skill_composer import ROLE_DEFAULT_SKILLS
 
         sia_path = SRC_ROOT / "core" / "orchestration" / "semantic_intent_analyzer.py"
-        tree = ast.parse(sia_path.read_text(encoding="utf-8"), filename=str(sia_path))
-        role_hint_defs = [
-            node.lineno
-            for node in ast.walk(tree)
-            if isinstance(node, (ast.Assign, ast.AnnAssign))
-            and any(
-                isinstance(t, ast.Name) and t.id == "_ROLE_SKILL_HINTS"
-                for t in (node.targets if isinstance(node, ast.Assign) else [node.target])
-            )
-        ]
-        assert not role_hint_defs, (
-            f"semantic_intent_analyzer.py must not redefine _ROLE_SKILL_HINTS (lines {role_hint_defs})"
+        imports = _imported_from(sia_path)
+        assert ("vibesop.core.orchestration.skill_composer", "infer_skills_for_role") in imports, (
+            "semantic_intent_analyzer.py must import infer_skills_for_role from skill_composer"
         )
 
         analyzer = SemanticIntentAnalyzer()
-        assert (
-            analyzer._skills_for_roles(["documenter"])["documenter"]
-            == (ROLE_DEFAULT_SKILLS["documenter"])
-        )
+        resolved = analyzer._skills_for_roles(list(ROLE_DEFAULT_SKILLS))
+        assert resolved == ROLE_DEFAULT_SKILLS
         assert "api-doc" in ROLE_DEFAULT_SKILLS["documenter"]
 
     def test_orchestration_uses_canonical_extract_first_json_object(self) -> None:
         from vibesop.core.orchestration.classifier import ClassifierAgent
         from vibesop.core.orchestration.semantic_intent_analyzer import SemanticIntentAnalyzer
+        from vibesop.utils.json_extract import extract_first_json_object
 
         for rel in (
             "core/orchestration/semantic_intent_analyzer.py",
             "core/orchestration/classifier.py",
+            "core/orchestration/collaboration_protocol.py",
         ):
             imports = _imported_from(SRC_ROOT / rel)
             assert ("vibesop.utils.json_extract", "extract_first_json_object") in imports, (
                 f"{rel} must import extract_first_json_object from vibesop.utils.json_extract"
             )
 
-        # String-embedded closing braces must not truncate JSON extraction (fixed by canonical helper)
+        # String-embedded closing braces, trailing comments in fences, and fenced step responses
+        assert extract_first_json_object('```json\n{"a": 1}\n// note\n```') == '{"a": 1}'
+        assert (
+            extract_first_json_object('```json\n{"a": "fix ``` block"}\n```')
+            == '{"a": "fix ``` block"}'
+        )
+
         payload = (
             'Here is the result: {"complexity": "simple", "reasoning": "fix } brace bug", '
             '"facets": ["test"], "suggested_roles": ["tester"], "squad_needed": false, '
@@ -676,7 +706,12 @@ class TestOrchestrationSingleSourceInvariants:
         cls_res = ClassifierAgent()._parse_llm_response(cls_payload, "review")
         assert cls_res.reasoning == "handles } safely"
 
-    def test_classifier_reuses_precomputed_intent_analysis(self) -> None:
+        step_res = ClassifierAgent()._parse_step_response(
+            'Sure!\n```json\n{"role": "reviewer", "confidence": 0.9}\n```'
+        )
+        assert step_res == {"role": "reviewer", "confidence": 0.9}
+
+    def test_classifier_reuses_analyzer_cache_and_precomputed_intent_analysis(self) -> None:
         from unittest.mock import MagicMock
 
         from vibesop.core.models import IntentAnalysis, WorkflowPattern
@@ -701,6 +736,16 @@ class TestOrchestrationSingleSourceInvariants:
         )
         assert res.pattern == WorkflowPattern.RED_TEAM
         mock_analyzer.analyze.assert_not_called()
+        # Mutating returned metadata must not poison precomputed IntentAnalysis
+        res.metadata["intent_analysis"]["facets"].append("mutated")
+        assert precomputed.facets == ["security_audit"]
+
+        # Repeated classify() on same ClassifierAgent reuses cached SemanticIntentAnalyzer
+        real_cls = ClassifierAgent()
+        real_cls.classify("run multi-agent architecture review")
+        assert len(real_cls._semantic_analyzer._cache) == 1
+        real_cls.classify("run multi-agent architecture review")
+        assert len(real_cls._semantic_analyzer._cache) == 1
 
 
 class TestCircuitBreakerPersistenceInvariants:
@@ -732,21 +777,26 @@ class TestCircuitBreakerPersistenceInvariants:
         )
         assert ts2._circuit_breaker.can_execute() is False
 
-    def test_circuit_breaker_uses_atomic_writer_for_persistence(self) -> None:
+    def test_circuit_breaker_uses_atomic_writer_and_cross_process_lock(self) -> None:
         cb_path = SRC_ROOT / "core" / "routing" / "circuit_breaker.py"
+        imports = _imported_from(cb_path)
+        assert ("vibesop.utils.atomic_writer", "write_text") in imports
+        assert ("vibesop.utils.file_lock", "cross_process_lock") in imports
+
         tree = ast.parse(cb_path.read_text(encoding="utf-8"), filename=str(cb_path))
-        save_fn = next(
-            (
-                n
-                for n in ast.walk(tree)
-                if isinstance(n, ast.FunctionDef) and n.name == "_save_state_fail_open"
-            ),
-            None,
-        )
-        assert save_fn is not None
-        atomic_imports = [
-            n
-            for n in ast.walk(save_fn)
-            if isinstance(n, ast.ImportFrom) and n.module == "vibesop.utils.atomic_writer"
+        non_atomic_writes = [
+            n.lineno
+            for n in ast.walk(tree)
+            if isinstance(n, ast.Call)
+            and (
+                (
+                    isinstance(n.func, ast.Attribute)
+                    and n.func.attr in {"write_text", "write_bytes", "write"}
+                )
+                or (isinstance(n.func, ast.Name) and n.func.id == "open")
+            )
         ]
-        assert atomic_imports, "_save_state_fail_open must persist via vibesop.utils.atomic_writer"
+        assert not non_atomic_writes, (
+            f"circuit_breaker.py must only write via atomic_writer, "
+            f"found raw writes at lines {non_atomic_writes}"
+        )

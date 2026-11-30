@@ -233,22 +233,34 @@ class CachedTokenizer:
         return len(self._cache)
 
 
-_LATIN_ALNUM_RE = re.compile(r"[a-z0-9_]+")
-_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
+_CJK_CHAR_CLASS = r"\u4e00-\u9fff\u3040-\u309f\u30a0-\u30ff\uac00-\ud7af"
+_WORD_ALNUM_RE = re.compile(rf"[^\W{_CJK_CHAR_CLASS}]+")
+_CJK_RUN_RE = re.compile(rf"[{_CJK_CHAR_CLASS}]+")
 
 
 def tokenize_cjk_bigrams(text: str, *, min_latin_len: int = 2) -> list[str]:
-    """Canonical Latin/alphanumeric + overlapping CJK-bigram tokenizer.
+    """Canonical multilingual word + overlapping CJK-bigram tokenizer.
 
-    Preserves alphanumeric/underscore technical terms (e.g. ``http2``, ``k8s``,
-    ``v2``, ``snake_case``) even when adjacent to CJK, and splits contiguous CJK
-    runs into overlapping 2-character bigrams (keeping lone CJK chars as unigrams).
-    Shared by ``LevenshteinMatcher._tokenize`` and ``_layers._tokenize_query``.
+    Preserves Unicode letters, digits, and compound underscore terms (e.g.
+    ``http2``, ``k8s_v2``, ``résumé``) even when adjacent to CJK, splits
+    underscore compounds into their component parts as well (so ``code_review``
+    matches both ``code_review`` and ``review``/typos), rejects pure-underscore
+    runs (``___``), and splits CJK/Kana/Hangul runs into overlapping 2-character
+    bigrams (keeping lone chars as unigrams).
     """
     if not text:
         return []
     lowered = text.lower()
-    tokens: list[str] = [w for w in _LATIN_ALNUM_RE.findall(lowered) if len(w) >= min_latin_len]
+    tokens: list[str] = []
+    for raw in _WORD_ALNUM_RE.findall(lowered):
+        cleaned = raw.strip("_")
+        if len(cleaned) < min_latin_len or not any(ch.isalnum() for ch in cleaned):
+            continue
+        tokens.append(cleaned)
+        if "_" in cleaned:
+            for part in cleaned.split("_"):
+                if len(part) >= min_latin_len and any(ch.isalnum() for ch in part):
+                    tokens.append(part)
     for run in _CJK_RUN_RE.findall(lowered):
         if len(run) == 1:
             tokens.append(run)
