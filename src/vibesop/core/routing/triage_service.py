@@ -46,6 +46,9 @@ LAST_GOOD_CONFIDENCE_DECAY = 0.7
 # Tokens the model may use to decline a match ("no skill fits this prompt").
 _NONE_TOKENS = frozenset({"none", "null", "n/a", "no-match", "nomatch", "no_match"})
 
+# Continuation cues that tie the current prompt to prior conversation turns.
+_CONTINUATION_MARKERS = ("还是", "再", "继续", "也", "另外", "还有")
+
 
 def _resolve_vibe_dir(cache_dir: str | Path) -> Path:
     """Locate the .vibe dir from a cache dir.
@@ -184,6 +187,13 @@ class TriageService:
     def config(self, value: RoutingConfig) -> None:
         self._config = value
 
+    @property
+    def cache_stats(self) -> dict[str, Any] | None:
+        """Return persistent triage cache hit/miss stats, or None when disabled."""
+        if self._triage_cache is None:
+            return None
+        return self._triage_cache.get_stats()
+
     def try_ai_triage(
         self,
         query: str,
@@ -208,15 +218,9 @@ class TriageService:
 
         # Build augmented query with memory context (before the cache lookup
         # so the persisted key matches what would be sent to the LLM).
+        has_continuation = any(p in query.lower() for p in _CONTINUATION_MARKERS)
         augmented_query = query
-        if (
-            context
-            and context.recent_queries
-            and (
-                len(query) < 20
-                or any(p in query.lower() for p in ("还是", "再", "继续", "也", "另外", "还有"))
-            )
-        ):
+        if context and context.recent_queries and (len(query) < 20 or has_continuation):
             augmented_query = (
                 "Conversation:\n"
                 + "\n".join(f"- {q}" for q in context.recent_queries[-3:])
@@ -225,27 +229,31 @@ class TriageService:
 
         # Persistent cross-process cache: fresh entries skip the LLM entirely;
         # stale ones (expired TTL / changed candidates) are kept as last-good.
-        # A fresh hit costs nothing (no recall, no LLM call), so it runs
-        # before the LLM-availability check, the prefilter, and the
-        # budget/circuit gates below — those only guard the LLM call path.
-        # Serving a fresh hit with no LLM configured is safe: the entry was
-        # itself an LLM routing decision, the candidates hash proves the
-        # decision context is unchanged, and the intent/scope guard below is
-        # re-validated on every hit. (Note: VIBE_AI_TRIAGE_ENABLED=0 only
-        # gates the LLM client, so fresh hits are still served under it; the
-        # config-level enable_ai_triage switch above remains the full
-        # kill switch.) The hash covers the full governed candidate pool (not the
-        # prefiltered window), which is what makes lookup possible before
-        # prefiltering; a changed set demotes the entry to stale, and
-        # _last_good_route then re-validates the skill still exists.
+        # Respect RoutingConfig.use_cache when explicitly set to False.
+        cache_enabled = (
+            self._triage_cache is not None and getattr(self._config, "use_cache", True) is not False
+        )
         stale_entry: dict[str, Any] | None = None
         candidate_lookup: dict[str, dict[str, Any]] = {
             c["id"]: c for c in candidates if c.get("id")
         }
-        if self._triage_cache is not None:
+        if cache_enabled and self._triage_cache is not None:
+            ttl_hours = self._cache_ttl_hours()
             fresh_entry, stale_entry = self._triage_cache.lookup(
-                augmented_query, candidates, self._cache_ttl_hours()
+                augmented_query, candidates, ttl_hours
             )
+            # Multi-turn hit recovery: when a self-contained short query was
+            # augmented with prior turns solely due to length (no continuation
+            # cue), also check the standalone normalized query so prior-turn
+            # history does not destroy cross-turn cache hit rate.
+            if fresh_entry is None and augmented_query != query and not has_continuation:
+                raw_fresh, raw_stale = self._triage_cache.lookup(
+                    query, candidates, ttl_hours, allow_similar=True
+                )
+                if raw_fresh is not None:
+                    fresh_entry = raw_fresh
+                elif stale_entry is None:
+                    stale_entry = raw_stale
             if fresh_entry is not None:
                 if not fresh_entry.get("skill_id"):
                     # Negative hit: this exact query (under this candidate
@@ -268,6 +276,22 @@ class TriageService:
                             skill_id,
                         )
                     else:
+                        cache_meta: dict[str, Any] = {
+                            "ai_triage": True,
+                            "persistent_cache": True,
+                            "cache_match": str(fresh_entry.get("_cache_match", "exact")),
+                            # Cache hit: nothing was sent to the LLM (the
+                            # prefilter below was skipped), so there is no
+                            # real model or parse mode — fixed placeholders
+                            # keep the metadata keys identical to the LLM
+                            # path ("cache" marks the provenance).
+                            "structured": False,
+                            "model": "cache",
+                            "candidates_sent": 0,
+                            "recall_method": None,
+                        }
+                        if "_cache_similarity" in fresh_entry:
+                            cache_meta["cache_similarity"] = fresh_entry["_cache_similarity"]
                         route = SkillRoute(
                             skill_id=skill_id,
                             confidence=float(fresh_entry["confidence"]),
@@ -275,19 +299,7 @@ class TriageService:
                             source=str(fresh_entry.get("source", "")),
                             description=str(fresh_entry.get("description", "")),
                             metadata=with_source_file(
-                                {
-                                    "ai_triage": True,
-                                    "persistent_cache": True,
-                                    # Cache hit: nothing was sent to the LLM (the
-                                    # prefilter below was skipped), so there is no
-                                    # real model or parse mode — fixed placeholders
-                                    # keep the metadata keys identical to the LLM
-                                    # path ("cache" marks the provenance).
-                                    "structured": False,
-                                    "model": "cache",
-                                    "candidates_sent": 0,
-                                    "recall_method": None,
-                                },
+                                cache_meta,
                                 candidate_lookup.get(skill_id) or {},
                             ),
                         )
@@ -439,7 +451,7 @@ class TriageService:
                 logger.debug(
                     "AI triage reply was unstructured; dropping weak signal (query hash hidden)"
                 )
-                if self._triage_cache is not None:
+                if cache_enabled and self._triage_cache is not None:
                     self._store_negative(augmented_query, candidates)
                 return None
 
@@ -493,10 +505,13 @@ class TriageService:
                             candidate,
                         ),
                     )
-                    if self._triage_cache is not None:
+                    if cache_enabled and self._triage_cache is not None:
                         # Hash the governed candidate pool so a later lookup can
                         # run before the prefilter (see lookup above).
-                        self._triage_cache.store(augmented_query, candidates, result.to_dict())
+                        route_dict = result.to_dict()
+                        self._triage_cache.store(augmented_query, candidates, route_dict)
+                        if augmented_query != query and not has_continuation:
+                            self._triage_cache.store(query, candidates, route_dict)
                     self._unstructured_drops = 0
                     return LayerResult(match=result, layer=RoutingLayer.AI_TRIAGE)
 
@@ -504,7 +519,7 @@ class TriageService:
             # verdict): a definitive no-match — cache it negatively so
             # repeat queries skip the LLM call.
             if parsed.get("structured"):
-                if self._triage_cache is not None:
+                if cache_enabled and self._triage_cache is not None:
                     self._store_negative(augmented_query, candidates)
                 self._unstructured_drops = 0
         except Exception as e:

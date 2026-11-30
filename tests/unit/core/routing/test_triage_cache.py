@@ -683,3 +683,124 @@ class TestNegativeCaching:
 
         result = service.try_ai_triage("hello world", changed)
         assert result is None
+
+
+class TestCanonicalNormalizationAndL2Similarity:
+    """Batch 1 (T1): canonical query normalization, L2 hashed-token similarity,
+    multi-turn hit recovery, use_cache switch, and hit/miss stats."""
+
+    def test_punctuation_nfkc_and_xml_wrapper_hit_exact_cache(self, tmp_path) -> None:
+        cache = TriageCache(tmp_path)
+        _store(cache, query="帮我排查数据库死锁报错！")
+
+        for variant in (
+            "帮我排查数据库死锁报错？",
+            "帮我排查数据库死锁报错",
+            "<user_query>帮我排查数据库死锁报错。</user_query>",
+            "  帮我排查数据库死锁报错  ",
+        ):
+            fresh, stale = cache.lookup(variant, _CANDIDATES, ttl_hours=72)
+            assert fresh is not None, f"expected exact hit for {variant!r}"
+            assert fresh["skill_id"] == "skill-a"
+            assert stale is None
+
+    def test_l2_similarity_hits_across_processes_without_leaking_tokens(self, tmp_path) -> None:
+        writer = TriageCache(tmp_path)
+        writer.store(
+            "debug database connection pool timeout error in postgres",
+            _CANDIDATES,
+            _ROUTE,
+        )
+        # Privacy check: neither raw query nor tokens appear in the JSON file.
+        raw_disk = writer.cache_path.read_text(encoding="utf-8")
+        for secret_tok in ("database", "postgres", "timeout", "connection"):
+            assert secret_tok not in raw_disk
+
+        # Fresh instance (simulates a separate CLI/hook process) with minor phrasing delta.
+        reader = TriageCache(tmp_path)
+        fresh, stale = reader.lookup(
+            "debug database connection pool timeout error in postgres please",
+            _CANDIDATES,
+            ttl_hours=72,
+        )
+        assert fresh is not None
+        assert stale is None
+        assert fresh["skill_id"] == "skill-a"
+        assert fresh["_cache_match"] == "similar"
+        assert fresh["_cache_similarity"] >= 0.80
+        assert reader.stats.similar_hits == 1
+        assert reader.stats.hit_rate == pytest.approx(1.0)
+
+    def test_l2_similarity_rejects_short_unrelated_and_negative_entries(self, tmp_path) -> None:
+        cache = TriageCache(tmp_path)
+        cache.store(
+            "please review this authentication token refresh logic",
+            _CANDIDATES,
+            {"skill_id": None, "confidence": 0.0, "source": "", "description": ""},
+        )
+        # Negative entries must never serve L2 similarity hits.
+        fresh, _ = cache.lookup(
+            "please review this authentication token refresh logic now",
+            _CANDIDATES,
+            ttl_hours=72,
+        )
+        assert fresh is None
+
+        # Unrelated positive query must not false-hit.
+        cache.store("debug database connection pool timeout error", _CANDIDATES, _ROUTE)
+        fresh, _ = cache.lookup(
+            "format markdown tables in documentation readme",
+            _CANDIDATES,
+            ttl_hours=72,
+        )
+        assert fresh is None
+
+    def test_multiturn_self_contained_query_recovers_standalone_cache(self, tmp_path) -> None:
+        cache = TriageCache(tmp_path)
+        _store(cache, query="排查数据库死锁问题")
+        service = _make_service(cache)
+        ctx = MagicMock()
+        ctx.recent_queries = ["刚刚看了下日志", "又看了一个文件"]
+
+        result = service.try_ai_triage("排查数据库死锁问题", _CANDIDATES, context=ctx)
+        assert result is not None
+        assert result.match.skill_id == "skill-a"
+        assert result.match.metadata["persistent_cache"] is True
+        service._llm.call.assert_not_called()
+
+    def test_multiturn_continuation_query_does_not_bypass_context(self, tmp_path) -> None:
+        cache = TriageCache(tmp_path)
+        _store(cache, query="再试一次")
+        service = _make_service(cache)
+        service._llm.call.return_value = MagicMock(
+            content='{"skill_id": "skill-b", "confidence": 0.9}',
+            model="test",
+            input_tokens=5,
+            output_tokens=5,
+        )
+        ctx = MagicMock()
+        ctx.recent_queries = ["帮我运行测试"]
+
+        result = service.try_ai_triage("再试一次", _CANDIDATES, context=ctx)
+        assert result is not None
+        assert result.match.skill_id == "skill-b"
+        service._llm.call.assert_called_once()
+
+    def test_use_cache_false_disables_lookup_and_store(self, tmp_path) -> None:
+        cache = TriageCache(tmp_path)
+        _store(cache, query="hello world")
+        service = _make_service(cache)
+        service._config.use_cache = False
+        service._llm.call.return_value = MagicMock(
+            content='{"skill_id": "skill-b", "confidence": 0.91}',
+            model="test",
+            input_tokens=5,
+            output_tokens=5,
+        )
+
+        result = service.try_ai_triage("hello world", _CANDIDATES)
+        assert result is not None
+        assert result.match.skill_id == "skill-b"
+        service._llm.call.assert_called_once()
+        assert service.cache_stats is not None
+        assert service.cache_stats["exact_hits"] == 0

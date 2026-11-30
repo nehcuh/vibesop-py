@@ -39,6 +39,11 @@ logger = logging.getLogger(__name__)
 _HASH_LENGTH = 16
 
 
+def normalize_miss_query(query: str) -> str:
+    """Canonical whitespace-collapsed lowercase key shared by MissCounter and MissedQueryTracker."""
+    return " ".join(query.split()).lower()
+
+
 @dataclass
 class MissedHashCluster:
     """A frequently-missed query cluster, identified by hash only (no raw text).
@@ -74,7 +79,7 @@ class MissCounter:
         the loop tick lock already serializes loop-driven routes.
         """
         try:
-            normalized = " ".join(query.split()).lower()
+            normalized = normalize_miss_query(query)
             if not normalized:
                 return
             digest = self._hash(normalized)
@@ -96,7 +101,7 @@ class MissCounter:
         Read-only companion to ``record`` used by the P2 live suggestion path
         to check whether the query being routed right now is a repeat miss.
         """
-        normalized = " ".join(query.split()).lower()
+        normalized = normalize_miss_query(query)
         if not normalized:
             return None
         digest = self._hash(normalized)

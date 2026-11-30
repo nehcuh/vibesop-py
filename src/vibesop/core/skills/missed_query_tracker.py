@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from vibesop.core.matching.tokenizers import tokenize
-from vibesop.core.skills.miss_counter import MissCounter
+from vibesop.core.skills.miss_counter import MissCounter, normalize_miss_query
 
 logger = logging.getLogger(__name__)
 
@@ -68,8 +68,8 @@ class MissedCluster:
 
 
 def normalize_query(query: str) -> str:
-    """Normalize a query exactly like ``MissCounter`` (collapse whitespace, lowercase)."""
-    return " ".join(query.split()).lower()
+    """Normalize a query via ``MissCounter``'s shared canonical helper."""
+    return normalize_miss_query(query)
 
 
 class MissedQueryTracker:
