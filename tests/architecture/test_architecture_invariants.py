@@ -85,3 +85,47 @@ class TestCacheWiringInvariants:
         matcher.fit(pool)
         assert "skill-a" in matcher._candidate_vectors
         assert "skill-b" in matcher._candidate_vectors
+
+
+class TestDecompositionSkillRecallInvariants:
+    """Batch 3 (T3): decomposition skill shortlisting must reuse canonical bm25_recall
+    and EmbeddingRecall writes must use per-PID atomic temp files."""
+
+    def test_unified_router_reuses_bm25_recall_without_hardcoded_cjk_list(self) -> None:
+        unified_path = SRC_ROOT / "core" / "routing" / "unified.py"
+        imports = _imported_from(unified_path)
+        assert ("vibesop.core.routing.lexical_recall", "bm25_recall") in imports
+        source = unified_path.read_text(encoding="utf-8")
+        assert "cjk_keywords" not in source
+
+    def test_decomposition_skills_ranks_query_match_above_unrelated_review_skills(
+        self, tmp_path: Path
+    ) -> None:
+        from vibesop.core.routing.unified import UnifiedRouter
+
+        router = UnifiedRouter(project_root=tmp_path)
+        candidates = [
+            {
+                "id": "generic/design-review-test",
+                "description": "design review analyze test plan workflow",
+                "keywords": ["design", "review", "test", "plan"],
+                "priority": "P1",
+            },
+            {
+                "id": "ops/helm-deploy",
+                "description": "deploy kubernetes helm chart to cluster",
+                "keywords": ["kubernetes", "helm"],
+                "priority": "P2",
+            },
+        ]
+        ranked = router.build_decomposition_skills(
+            candidates=candidates,
+            limit=2,
+            query="deploy kubernetes helm chart",
+        )
+        assert ranked[0].startswith("ops/helm-deploy:")
+
+    def test_triage_recall_uses_per_pid_atomic_tmp(self) -> None:
+        source = (SRC_ROOT / "core" / "routing" / "triage_recall.py").read_text(encoding="utf-8")
+        assert "os.getpid()" in source
+        assert '.with_suffix(".tmp")' not in source

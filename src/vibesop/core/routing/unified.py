@@ -55,6 +55,7 @@ from vibesop.core.routing._protocols import LLMFactory, PromptBuilder, SkillLoad
 from vibesop.core.routing.context_mixin import RouterContextMixin
 from vibesop.core.routing.degradation import DegradationManager
 from vibesop.core.routing.intent_constraints import intent_clauses
+from vibesop.core.routing.lexical_recall import bm25_recall
 from vibesop.core.routing.matcher_pipeline import (
     MatcherPipeline,
     filter_invocation_disabled_candidates,
@@ -444,73 +445,15 @@ class UnifiedRouter(
         )
 
         if query:
-            query_lower = query.lower()
-            # Extract simple tokens (words >= 2 chars)
-            import re
-
-            tokens = set(re.findall(r"[a-zA-Z\-]{2,}", query_lower))
-            # Also include common CJK analysis keywords as whole substrings
-            cjk_keywords = [
-                "分析",
-                "审查",
-                "设计",
-                "调试",
-                "优化",
-                "规划",
-                "测试",
-                " review",
-                " analyze",
-                " debug",
-                " design",
-                " plan",
-                " test",
-            ]
-
-            def _relevance_score(c: dict[str, Any]) -> float:
-                score = 0.0
-                cid = c.get("id", "").lower()
-                desc = c.get("description", "").lower()
-                intent = (c.get("intent") or "").lower()
-                keywords = [k.lower() for k in c.get("keywords", [])]
-                triggers = [t.lower() for t in c.get("triggers", [])]
-
-                # ID match (highest weight)
-                for t in tokens:
-                    if t in cid:
-                        score += 3.0
-
-                # Keyword / trigger match
-                for t in tokens:
-                    if any(t in k for k in keywords):
-                        score += 2.5
-                    if any(t in tr for tr in triggers):
-                        score += 2.0
-
-                # Description / intent match
-                for t in tokens:
-                    if t in desc:
-                        score += 1.0
-                    if t in intent:
-                        score += 1.0
-
-                # CJK / common substrings
-                for kw in cjk_keywords:
-                    kw_lower = kw.lower().strip()
-                    if kw_lower in cid or kw_lower in desc or kw_lower in intent:
-                        score += 2.0
-                    if any(kw_lower in k for k in keywords):
-                        score += 2.0
-
-                # Boost P0 skills slightly so high-priority builtins stay visible
-                if c.get("priority") == "P0":
-                    score += 0.5
-
-                return score
-
+            ranked_ids = bm25_recall(query, skill_candidates, top_n=len(skill_candidates))
+            rank_pos = {sid: idx for idx, sid in enumerate(ranked_ids)}
             skill_candidates = sorted(
                 skill_candidates,
-                key=_relevance_score,
-                reverse=True,
+                key=lambda c: (
+                    0 if str(c.get("id", "")) in rank_pos else 1,
+                    rank_pos.get(str(c.get("id", "")), 0),
+                    0 if c.get("priority") == "P0" else 1,
+                ),
             )
 
         return [

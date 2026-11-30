@@ -26,9 +26,11 @@ incompatible vectors.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
+import os
 import time
 from pathlib import Path
 from typing import Any
@@ -219,6 +221,7 @@ class EmbeddingRecall:
     def _read_cache(self) -> dict[str, Any]:
         """Read cache state; corruption returns an empty dict (self-heals
         on the next ``_write_cache``). Caller must hold the lock."""
+        self._cleanup_stale_tmp()
         if not self.cache_path.exists():
             return {}
         try:
@@ -228,12 +231,18 @@ class EmbeddingRecall:
             return {}
         return data if isinstance(data, dict) else {}
 
+    def _cleanup_stale_tmp(self) -> None:
+        """Sweep per-PID tmp leftovers from crashed writers."""
+        for tmp in self.cache_path.parent.glob(f"{self.cache_path.stem}.*.tmp"):
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+
     def _write_cache(self, data: dict[str, Any]) -> None:
-        """Persist cache state via atomic temp+rename. Caller must hold
+        """Persist cache state via atomic per-PID temp+rename. Caller must hold
         the lock; failures propagate to ``_refresh_cache``, which skips
         silently (the next route re-encodes and retries)."""
         self.cache_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = self.cache_path.with_suffix(".tmp")
+        tmp_path = self.cache_path.with_suffix(f".{os.getpid()}.tmp")
         with tmp_path.open("w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False)
         tmp_path.replace(self.cache_path)
