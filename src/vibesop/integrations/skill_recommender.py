@@ -72,7 +72,7 @@ class SkillRecommender:
                 continue
             skill_id = str(c.get("id", ""))
             intent_lower = str(c.get("intent", "")).lower()
-            triggers = c.get("triggers", [])
+            triggers = c.get("triggers") or []
             priority = str(c.get("priority", "P2"))
 
             intent_kw = self._intent_overlap(intent_lower, matched_domains)
@@ -126,7 +126,7 @@ class SkillRecommender:
             skill_id = str(c.get("id", ""))
             namespace = str(c.get("namespace", "builtin"))
             intent_lower = str(c.get("intent", "")).lower()
-            triggers = c.get("triggers", [])
+            triggers = c.get("triggers") or []
             priority = str(c.get("priority", "P2"))
 
             intent_kw = self._intent_overlap(intent_lower, matched_domains)

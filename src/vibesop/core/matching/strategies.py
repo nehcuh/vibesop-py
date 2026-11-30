@@ -92,7 +92,9 @@ class KeywordMatcher:
 
     def __init__(self, config: MatcherConfig | None = None):
         self._config = config or MatcherConfig()
-        self._cache: collections.OrderedDict[str, list[MatchResult]] = collections.OrderedDict()
+        self._cache: collections.OrderedDict[tuple[Any, ...], list[MatchResult]] = (
+            collections.OrderedDict()
+        )
         self._idf: IDFTable | None = None
 
     def match(
@@ -107,12 +109,14 @@ class KeywordMatcher:
             (
                 str(c.get("id", "")),
                 str(c.get("name", "")),
+                str(c.get("intent", "")),
+                str(c.get("namespace", "")),
                 str(c.get("description", "")),
                 tuple(str(k) for k in (c.get("keywords") or [])),
             )
             for c in candidates
         )
-        cache_key = f"keyword:{self._config.min_confidence}:{hash(pool_sig)}:{query}"
+        cache_key = (self._config.min_confidence, pool_sig, query)
         if self._config.use_cache and cache_key in self._cache:
             self._cache.move_to_end(cache_key)
             return self._cache[cache_key][:top_k]

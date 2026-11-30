@@ -131,7 +131,7 @@ class TriageCache:
         return self._stats.to_dict()
 
     def _get_salt(self) -> bytes:
-        """Load or create a per-project 0o600 salt for HMAC token fingerprints."""
+        """Load or atomically create a per-project 0o600 salt for HMAC token fingerprints."""
         if self._salt is not None:
             return self._salt
         try:
@@ -142,23 +142,26 @@ class TriageCache:
                     return self._salt
             self.salt_path.parent.mkdir(parents=True, exist_ok=True)
             generated = secrets.token_hex(32)
-            fd = os.open(
-                self.salt_path,
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                0o600,
-            )
+            # Atomic publish via 0o600 per-PID temp file + hard link so a
+            # concurrent reader can never observe an empty/partial salt file.
+            tmp_salt = self.salt_path.with_suffix(f".{os.getpid()}.tmp")
+            fd = os.open(tmp_salt, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             try:
                 os.write(fd, generated.encode("utf-8"))
             finally:
                 os.close(fd)
-            self._salt = generated.encode("utf-8")
-            return self._salt
-        except FileExistsError:
-            raw = self.salt_path.read_text(encoding="utf-8").strip()
-            self._salt = raw.encode("utf-8") if raw else b"fallback-ephemeral"
+            try:
+                os.link(tmp_salt, self.salt_path)
+                self._salt = generated.encode("utf-8")
+            except FileExistsError:
+                raw = self.salt_path.read_text(encoding="utf-8").strip()
+                self._salt = raw.encode("utf-8") if raw else secrets.token_bytes(16)
+            finally:
+                with contextlib.suppress(OSError):
+                    tmp_salt.unlink()
             return self._salt
         except OSError:
-            # Fail-open fallback when storage_dir is read-only: ephemeral salt.
+            # Fail-open fallback when storage_dir is read-only: ephemeral random salt.
             self._salt = secrets.token_bytes(16)
             return self._salt
 
@@ -326,11 +329,13 @@ class TriageCache:
         similarity_threshold: float,
     ) -> dict[str, Any] | None:
         """L2 privacy-preserving Jaccard similarity lookup over salted lexical tokens."""
+        # Skip L2 similarity whenever negation is present (exact L1 only — Review 2 nit).
+        if self._has_negation(query):
+            return None
         query_hashes = set(self.token_fingerprints(query))
         if len(query_hashes) < MIN_SIMILAR_TOKENS:
             return None
 
-        query_negated = self._has_negation(query)
         ttl_seconds = ttl_hours * 3600
         best_entry: dict[str, Any] | None = None
         best_key: tuple[float, float] = (0.0, 0.0)
@@ -344,7 +349,7 @@ class TriageCache:
                 continue
             if entry.get("candidates_hash") != cand_hash:
                 continue
-            if bool(entry.get("negated", False)) != query_negated:
+            if bool(entry.get("negated", False)):
                 continue
             ts = float(entry.get("ts", 0))
             if now - ts > ttl_seconds:

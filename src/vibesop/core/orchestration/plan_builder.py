@@ -366,25 +366,33 @@ class PlanBuilder:
 
                 skill_id = primary.skill_id
                 confidence = primary.confidence
-                alternatives = getattr(route_result, "alternatives", [])
+                # Filter alternatives ONCE: exclude management tools (slash-*),
+                # invocation-disabled skills, and passive [RECOMMENDED]/[DISCOVER]
+                # suggestions so neither fallback substitution nor capability
+                # re-ranking can re-introduce them (Review 2 P1-3).
+                alternatives = [
+                    a
+                    for a in (getattr(route_result, "alternatives", None) or [])
+                    if not is_management_skill_id(a.skill_id)
+                    and a.skill_id not in disabled_ids
+                    and not (getattr(a, "metadata", None) or {}).get("recommended")
+                    and not (getattr(a, "metadata", None) or {}).get("discovery")
+                ]
 
                 # Never assign VibeSOP management tools (slash-*) to sub-tasks.
                 # These are CLI meta-tools, not domain skills. Try the best
-                # alternative instead; if none, skip the step.
+                # eligible alternative instead; if none, preserve unresolved step.
                 if is_management_skill_id(skill_id):
-                    non_mgmt_alt = next(
-                        (a for a in alternatives if not is_management_skill_id(a.skill_id)),
-                        None,
-                    )
-                    if non_mgmt_alt is not None:
+                    if alternatives:
+                        alt = alternatives[0]
                         logger.info(
                             "Sub-task %d: management skill '%s' → alternative '%s'",
                             i,
                             skill_id,
-                            non_mgmt_alt.skill_id,
+                            alt.skill_id,
                         )
-                        skill_id = non_mgmt_alt.skill_id
-                        confidence = non_mgmt_alt.confidence
+                        skill_id = alt.skill_id
+                        confidence = alt.confidence
                     else:
                         logger.warning(
                             "Sub-task %d: management skill '%s' matched but no "

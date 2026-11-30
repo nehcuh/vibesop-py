@@ -230,7 +230,7 @@ class IntentInterceptor:
             2.5 if ("一" <= ch <= "鿿" or "぀" <= ch <= "ヿ") else 1.0 for ch in stripped
         )
         is_short = effective_len < self.MIN_QUERY_LENGTH
-        is_explicit = stripped.startswith("/") or stripped.startswith("!")
+        is_explicit = stripped.startswith(("/", "!", "@"))
         if is_short and not is_explicit:
             return InterceptionDecision(
                 should_route=False,

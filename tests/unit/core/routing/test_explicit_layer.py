@@ -142,3 +142,25 @@ class TestCheckExplicitOverride:
         assert check_explicit_override("use systematic-debugging here", candidates)[0] == (
             "builtin/systematic-debugging"
         )
+
+    def test_prose_run_and_bare_ambiguous_suffix_do_not_hijack(self) -> None:
+        """Review 2 P1-1 & P1-2: ordinary prose and ambiguous bare pack suffixes fail closed."""
+        from vibesop.core.routing.explicit_layer import extract_explicit_skill_token
+
+        assert (
+            extract_explicit_skill_token("run 2 parallel agents to audit security and write tests")
+            is None
+        )
+        assert extract_explicit_skill_token("run unit tests and then deploy to staging") is None
+        assert extract_explicit_skill_token("// TODO: refactor and test") is None
+        assert extract_explicit_skill_token("用中文调用 code-review") == "code-review"
+
+        # Bare "review" in prose must NOT hijack to arbitrary pack skill via suffix
+        pack_cands = [{"id": "gstack/review"}, {"id": "mattpocock/review"}]
+        assert check_explicit_override("run review on this PR", pack_cands) == (None, None)
+        # Ambiguous suffix fails closed even with explicit "skill" marker
+        assert check_explicit_override("use skill review", pack_cands) == (None, None)
+        # Single-pack unambiguous explicit skill marker succeeds
+        assert check_explicit_override("use skill review", [{"id": "gstack/review"}])[0] == (
+            "gstack/review"
+        )

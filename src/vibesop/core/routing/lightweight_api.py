@@ -59,9 +59,16 @@ class LightweightRouter:
         self._plan_annotator = plan_annotator
         self._allow_ai_triage = allow_ai_triage
         # Sub-agent default: single-task skill adaptation unless the caller
-        # explicitly requests orchestration or injects a plan_annotator.
-        self._orchestrate = orchestrate if orchestrate is not None else (plan_annotator is not None)
+        # explicitly requests orchestration or injects a plan_annotator (via
+        # __init__ or set_plan_annotator).
+        self._orchestrate_override = orchestrate
         self._router: Any = None
+
+    @property
+    def _should_orchestrate(self) -> bool:
+        if self._orchestrate_override is not None:
+            return self._orchestrate_override
+        return self._plan_annotator is not None
 
     def set_plan_annotator(self, annotator: Any) -> None:
         """Inject the plan annotator, including on an already-built router."""
@@ -125,7 +132,7 @@ class LightweightRouter:
                 if "phase" in context:
                     ctx.strategy_hint = f"phase:{context['phase']}"
 
-            if self._orchestrate:
+            if self._should_orchestrate:
                 result = router.orchestrate(query, context=ctx)
             else:
                 result = router.route(query, context=ctx, record_telemetry=False)

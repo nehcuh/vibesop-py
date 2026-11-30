@@ -125,6 +125,7 @@ class TestLightweightRouterPlanAnnotator:
         router.set_plan_annotator("ann")
         assert live.plan_annotator == "ann"
         assert router._plan_annotator == "ann"
+        assert router._should_orchestrate is True
 
 
 # ── AgentRuntime.route_step tests ────────────────────────────────────────────
