@@ -79,36 +79,15 @@ class RouterOrchestrationMixin:
         return host._task_decomposer
 
     def _init_decomposer_llm(self) -> Any | None:
-        """Initialize LLM client for TaskDecomposer, independent of TriageService.
-
-        Tries in order:
-        1. Agent Runtime LLM (set via set_llm())
-        2. TriageService's cached LLM
-        3. Direct provider creation from environment
-        """
+        """Delegate LLM resolution to the canonical ``UnifiedRouter.resolve_llm()``."""
+        resolver = getattr(self, "resolve_llm", None)
+        if callable(resolver):
+            return resolver()
         host = cast("_OrchestrationHost", self)
-
-        # 1. Agent Runtime LLM
         agent_llm = getattr(host, "_llm", None)
         if agent_llm is not None:
             return agent_llm
-
-        # 2. TriageService's cached LLM
-        triage_llm = getattr(host._triage_service, "_llm", None)
-        if triage_llm is not None:
-            return triage_llm
-
-        # 3. Injected factory
-        llm_factory = getattr(host, "_llm_factory", None)
-        if callable(llm_factory):
-            try:
-                provider = llm_factory()
-                if provider is not None and provider.configured():
-                    return provider
-            except Exception as e:
-                host.logger.warning("Failed to invoke LLM factory: %s", e)
-
-        return None
+        return getattr(host._triage_service, "_llm", None)
 
     def _get_plan_builder(self) -> PlanBuilder:
         host = cast("_OrchestrationHost", self)

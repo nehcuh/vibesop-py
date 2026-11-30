@@ -432,6 +432,10 @@ class RoutingConfig(TolerantConfig):
         le=0.2,
         description="Confidence boost for current skill in multi-turn continuity",
     )
+    enable_quality_boost: bool = Field(
+        default=True,
+        description="Enable evaluator grade-based confidence adjustment for skills with >=3 routes",
+    )
     fallback_mode: Literal["transparent", "silent", "disabled"] = Field(
         default="transparent",
         description="Behavior when no skill matches: transparent (explain + suggest), silent (quiet fallback), disabled (show 'no match')",

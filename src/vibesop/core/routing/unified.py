@@ -794,6 +794,7 @@ class UnifiedRouter(
                 deprecated_warnings,
                 conversation,
                 original_query,
+                context,
             )
 
         return None
@@ -1442,6 +1443,49 @@ class UnifiedRouter(
     @routing_config.setter
     def routing_config(self, value: ConfigRoutingConfig) -> None:
         self._config = value
+        # Propagate updated config to all child services, matchers, and degradation
+        # manager so CLI overrides (e.g. --min-confidence) take effect everywhere.
+        self._triage_service.config = value
+        self._matcher_pipeline._config = value
+        self._optimization_service._config = value
+        self._degradation_manager.update_config(value)
+        for _layer, matcher in self._matchers:
+            m_cfg = getattr(matcher, "_config", None)
+            if m_cfg is not None:
+                m_cfg.min_confidence = value.min_confidence
+                m_cfg.use_cache = value.use_cache
+                m_cfg.keyword_coverage_ref = value.keyword_coverage_ref
+                m_cfg.keyword_anchor_idf_min = value.keyword_anchor_idf_min
+                m_cfg.keyword_anchor_cap = value.keyword_anchor_cap
+                m_cfg.keyword_multi_anchor_min = value.keyword_multi_anchor_min
+                m_cfg.keyword_multi_anchor_cov_floor = value.keyword_multi_anchor_cov_floor
+                m_cfg.keyword_name_idf_min = value.keyword_name_idf_min
+                m_cfg.tfidf_anchor_gate_enabled = value.tfidf_anchor_gate_enabled
+
+    def resolve_llm(self) -> Any | None:
+        """Canonical LLM client resolver shared by triage, orchestrator, and decomposer.
+
+        Tries in order:
+        1. Explicitly injected ``self._llm`` (via ``set_llm()``)
+        2. ``TriageService``'s cached LLM
+        3. ``self._llm_factory`` (lazily created, span-wrapped, and cached)
+        """
+        if self._llm is not None:
+            return self._llm
+        triage_llm = getattr(self._triage_service, "_llm", None)
+        if triage_llm is not None:
+            return triage_llm
+        if callable(self._llm_factory):
+            try:
+                provider = self._llm_factory()
+                if provider is not None and provider.configured():
+                    wrapped = _maybe_wrap_for_spans(provider)
+                    self._llm = wrapped
+                    self._triage_service._llm = wrapped
+                    return wrapped
+            except Exception as e:
+                logger.warning("Failed to invoke LLM factory: %s", e)
+        return None
 
     @property
     def triage_service(self) -> TriageService:

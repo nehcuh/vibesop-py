@@ -262,7 +262,7 @@ class TriageService:
             # Never run L2 similarity on conversation-wrapped prompts (prior
             # turns dominate token overlap and would false-hit unrelated
             # follow-ups — Review 1 P1-1).
-            fresh_entry, stale_entry = self._triage_cache.lookup(
+            fresh_entry, stale_entry = self._cache_lookup(
                 augmented_query,
                 candidates,
                 ttl_hours,
@@ -274,7 +274,7 @@ class TriageService:
             # wrapped solely due to length, check the standalone cache so prior
             # history does not destroy cross-turn cache hit rate.
             if fresh_entry is None and can_recover_standalone:
-                raw_fresh, raw_stale = self._triage_cache.lookup(
+                raw_fresh, raw_stale = self._cache_lookup(
                     query, candidates, ttl_hours, allow_similar=True, record_miss=True
                 )
                 if raw_fresh is not None:
@@ -538,7 +538,7 @@ class TriageService:
                         # index conversation-wrapped prompts into L2 similarity,
                         # and never dual-store context-conditioned decisions
                         # under the bare standalone query key (Review 1 P1-1/P1-2).
-                        self._triage_cache.store(
+                        self._cache_store(
                             augmented_query,
                             candidates,
                             result.to_dict(),
@@ -878,6 +878,43 @@ class TriageService:
         """Persistent-cache TTL in hours (default 72); tolerant of mocks."""
         ttl = getattr(self._config, "triage_cache_ttl_hours", 72)
         return float(ttl) if isinstance(ttl, (int, float)) else 72.0
+
+    def _cache_lookup(
+        self,
+        query: str,
+        candidates: list[dict[str, Any]],
+        ttl_hours: float,
+        *,
+        allow_similar: bool = True,
+        record_miss: bool = True,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """Forward lookup kwargs to TriageCache while tolerating legacy 3-arg wrappers."""
+        assert self._triage_cache is not None
+        try:
+            return self._triage_cache.lookup(
+                query,
+                candidates,
+                ttl_hours,
+                allow_similar=allow_similar,
+                record_miss=record_miss,
+            )
+        except TypeError:
+            return self._triage_cache.lookup(query, candidates, ttl_hours)
+
+    def _cache_store(
+        self,
+        query: str,
+        candidates: list[dict[str, Any]],
+        route: dict[str, Any],
+        *,
+        index_similar: bool = True,
+    ) -> None:
+        """Forward store kwargs to TriageCache while tolerating legacy 3-arg wrappers."""
+        assert self._triage_cache is not None
+        try:
+            self._triage_cache.store(query, candidates, route, index_similar=index_similar)
+        except TypeError:
+            self._triage_cache.store(query, candidates, route)
 
     def _store_negative(self, query: str, candidates: list[dict[str, Any]]) -> None:
         """Persist a definitive no-match so repeat queries skip the LLM call

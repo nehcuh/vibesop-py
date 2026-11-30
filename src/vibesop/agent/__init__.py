@@ -224,8 +224,8 @@ class AgentRouter:
         if _is_junk_query(query):
             return []
 
-        # Initialize decomposer with injected LLM
-        decomposer = TaskDecomposer(llm_client=self._router.llm)
+        # Initialize decomposer with resolved LLM (supports both set_llm and set_llm_factory)
+        decomposer = TaskDecomposer(llm_client=self._router.resolve_llm())
 
         # Pass the skill catalog so the LLM can pre-assign skill_id per sub-task —
         # without it, PlanBuilder falls back to skip_ai_triage routing and every

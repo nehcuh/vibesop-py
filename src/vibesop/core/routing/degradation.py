@@ -21,6 +21,10 @@ class DegradationManager:
     """Evaluate routing match confidence and assign a degradation level."""
 
     def __init__(self, config: RoutingConfig) -> None:
+        self.update_config(config)
+
+    def update_config(self, config: RoutingConfig) -> None:
+        """Synchronize degradation thresholds when RoutingConfig is updated."""
         self._enabled = getattr(config, "degradation_enabled", True)
         self._auto_threshold = getattr(config, "degradation_auto_threshold", 0.6)
         self._suggest_threshold = getattr(config, "degradation_suggest_threshold", 0.4)

@@ -91,7 +91,7 @@ class OptimizationService:
             return matches
 
         current_skill = context.current_skill
-        stickiness_boost = getattr(self._config, "session_stickiness_boost", 0.03)
+        stickiness_boost = getattr(self._config, "session_stickiness_boost", 0.08)
 
         if stickiness_boost <= 0:
             return matches
@@ -161,7 +161,7 @@ class OptimizationService:
         Only skills with sufficient usage history (>=3 routes) are adjusted
         to avoid penalizing new skills.
         """
-        if not matches:
+        if not matches or getattr(self._config, "enable_quality_boost", True) is False:
             return matches
 
         try:

@@ -265,3 +265,72 @@ class TestSubAgentAndOrchestrationContractInvariants:
         assert out["skill_id"] == "builtin/systematic-debugging"
         mock_router.route.assert_called_once()
         mock_router.orchestrate.assert_not_called()
+
+
+class TestRouterConfigAndLLMWiringInvariants:
+    """Batch 7 (T7): routing_config setter must propagate to child services/matchers,
+    resolve_llm must bridge llm_factory to orchestrator/decomposer, and
+    enable_quality_boost=False must be honored."""
+
+    def test_routing_config_setter_propagates_to_all_subcomponents(self, tmp_path: Path) -> None:
+        from vibesop.core.config import RoutingConfig
+        from vibesop.core.routing.unified import UnifiedRouter
+
+        router = UnifiedRouter(project_root=tmp_path)
+        updated = router.routing_config.model_copy(
+            update={"min_confidence": 0.12, "degradation_auto_threshold": 0.77, "use_cache": False}
+        )
+        assert isinstance(updated, RoutingConfig)
+        router.routing_config = updated
+
+        assert router._triage_service.config.min_confidence == 0.12
+        assert router._matcher_pipeline._config.min_confidence == 0.12
+        assert router._optimization_service._config.min_confidence == 0.12
+        assert router._degradation_manager._auto_threshold == 0.77
+        for _layer, matcher in router._matchers:
+            m_cfg = getattr(matcher, "_config", None)
+            if m_cfg is not None:
+                assert m_cfg.min_confidence == 0.12
+                assert m_cfg.use_cache is False
+
+    def test_resolve_llm_invokes_llm_factory_and_reaches_orchestrator(self, tmp_path: Path) -> None:
+        from unittest.mock import MagicMock
+
+        from vibesop.core.routing.unified import UnifiedRouter
+
+        fake_llm = MagicMock()
+        fake_llm.configured.return_value = True
+        router = UnifiedRouter(project_root=tmp_path)
+        router.set_llm_factory(lambda: fake_llm)
+
+        resolved = router.resolve_llm()
+        assert resolved is not None
+        assert router._init_decomposer_llm() is resolved
+
+        orch_src = (SRC_ROOT / "core" / "routing" / "orchestrator.py").read_text(encoding="utf-8")
+        assert "resolve_llm" in orch_src
+        assert orch_src.count("ClassifierAgent(") == 1
+
+    def test_quality_boost_respects_enable_quality_boost_false(self) -> None:
+        from unittest.mock import MagicMock
+
+        from vibesop.core.config import OptimizationConfig, RoutingConfig
+        from vibesop.core.matching import MatchResult, MatcherType
+        from vibesop.core.routing.optimization_service import OptimizationService
+
+        svc = OptimizationService(
+            config=RoutingConfig(enable_quality_boost=False),
+            optimization_config=OptimizationConfig(),
+            preference_booster=MagicMock(),
+            cluster_index=MagicMock(),
+            conflict_resolver=MagicMock(),
+            get_instinct_learner=MagicMock(),
+        )
+        m = MatchResult(
+            skill_id="builtin/code-review",
+            confidence=0.8,
+            matcher_type=MatcherType.KEYWORD,
+        )
+        out = svc._apply_quality_boost([m])
+        assert out == [m]
+        assert svc._evaluator is None

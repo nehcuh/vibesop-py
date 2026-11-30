@@ -225,8 +225,8 @@ class RouterResultMixin:
             start_time=start_time,
             deprecated_warnings=deprecated_warnings if deprecated_warnings else None,
         )
-        # Persist session state with the selected skill
-        host._save_session_state(result, None)
+        # Persist session state with the selected skill (preserve caller context)
+        host._save_session_state(result, context)
         # Save conversation turn for multi-turn support
         if conversation:
             conversation.add_turn(

@@ -173,12 +173,13 @@ def install_lookup_observer(cache: Any) -> dict[str, Any]:
         query: str,
         candidates: list[Any],
         ttl_hours: float,
+        **kwargs: Any,
     ) -> tuple[Any, Any]:
         captured["reached"] = True
         captured["calls"] = int(captured["calls"]) + 1
         captured["query"] = query
         captured["key"] = type(cache).key_for(query)
-        return original(query, candidates, ttl_hours)
+        return original(query, candidates, ttl_hours, **kwargs)
 
     cache.lookup = lookup
     return captured

@@ -197,6 +197,11 @@ class Orchestrator:
         if _is_junk_query(_unwrap_user_query(query)):
             return self._router._to_orchestration_result(single_result, query)
 
+        # Resolve LLM once via canonical router.resolve_llm() so factory-backed
+        # CLI/AgentRuntime setups also reach MultiIntentDetector & ClassifierAgent.
+        resolver = getattr(self._router, "resolve_llm", None)
+        resolved_llm = resolver() if callable(resolver) else getattr(self._router, "_llm", None)
+
         # 3. Multi-intent detection
         with self._phase_span("detection", query):
             cb.on_phase_start(
@@ -208,7 +213,7 @@ class Orchestrator:
             )
             detector = self._router._get_multi_intent_detector()
             should_decompose = detector.should_decompose(
-                query, single_result, llm_client=self._router._llm
+                query, single_result, llm_client=resolved_llm
             )
             cb.on_phase_complete(
                 PhaseInfo(
@@ -273,7 +278,7 @@ class Orchestrator:
             from vibesop.core.models import ClassifierResult, WorkflowPattern
             from vibesop.core.orchestration.classifier import ClassifierAgent
 
-            classifier = ClassifierAgent(llm_client=self._router._llm)
+            classifier = ClassifierAgent(llm_client=resolved_llm)
             classification = classifier.classify(query, sub_tasks)
 
             # Check for explicit overrides from CLI (e.g. --pattern fan_out --verify)
@@ -436,12 +441,12 @@ class Orchestrator:
             # bind_task_context propagates step.step_id into the span so the DAG
             # rebuilder can JOIN step.spans = [s for s in spans if s.task_id == step.step_id].
             # grok+pi P0-1: NO plan_id fallback — every bound span must carry a step_id.
-            step_classifier = ClassifierAgent(llm_client=self._router._llm)
+            # Reuse the ClassifierAgent constructed above for per-step classification.
             for step in plan.steps:
                 idx = step.step_number - 1
                 sub_task = sub_tasks[idx] if 0 <= idx < len(sub_tasks) else None
                 with bind_task_context(step.step_id, step.assigned_role):
-                    step_classifier.classify_step(step, sub_task)
+                    classifier.classify_step(step, sub_task)
 
             # Persist final plan state via PlanTracker so the DAG rebuilder
             # can JOIN plan ↔ spans.jsonl (v3 Phase A Task 10, P0-2). The
