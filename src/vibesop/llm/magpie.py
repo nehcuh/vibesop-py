@@ -195,6 +195,10 @@ def create_magpie_provider(
         else:
             port = read_magpie_port()
             resolved_base = f"http://127.0.0.1:{port}/v1"
+            logger.info(
+                "Magpie gateway probe did not respond; falling back to unprobed %s",
+                resolved_base,
+            )
     elif not resolved_base.endswith("/v1"):
         resolved_base = f"{resolved_base}/v1"
 

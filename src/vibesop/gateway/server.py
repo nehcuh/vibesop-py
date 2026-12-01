@@ -8,16 +8,24 @@ native plugin pages (``magpie.page``).
 Security & architecture invariants:
 - Loopback-only by default (``127.0.0.1:3489``). Non-loopback binding is
   refused unless ``allow_remote=True`` AND a non-empty ``auth_token`` is set.
-- Optional Bearer authentication uses constant-time ``hmac.compare_digest``.
+- DNS-rebinding defense: loopback servers enforce an explicit ``Host`` header
+  allowlist (rejecting foreign hostnames with HTTP 403).
+- Optional Bearer authentication uses constant-time ``hmac.compare_digest``
+  over UTF-8 bytes.
+- Server-level ``allow_ai_triage`` is a strict ceiling: requests may narrow
+  (disable) AI triage, never widen it when disabled on the server.
 - All skill routing delegates to canonical ``LightweightRouter`` (single-task
   ``orchestrate=False`` contract backed by ``UnifiedRouter`` + ``TriageCache``
-  + ``TriageCircuitBreaker``).
-- Every matched skill file is audited by ``SkillSecurityAuditor`` before its
-  excerpt is returned (fail-closed on CRITICAL/HIGH threats).
+  + ``TriageCircuitBreaker``), serialized per pooled router, reading candidates
+  via lock-protected ``get_cached_candidates()``.
+- Every matched skill file is read once and audited via canonical
+  ``SkillSecurityAuditor.audit_skill_file_with_content()`` (no TOCTOU;
+  fail-closed on CRITICAL/HIGH threats).
 - ``/v1/observe`` records structured counters only (never stores raw prompts
   or model replies).
 - ``/v1/verify-delivery`` delegates to canonical ``is_verified_success`` /
-  ``is_acceptance_failure`` and ``PlanTracker``.
+  ``is_acceptance_failure`` and ``PlanTracker.get_plan()`` without creating
+  stray ``.vibe/`` directories on read-only checks.
 """
 
 from __future__ import annotations
@@ -28,11 +36,12 @@ import os
 import threading
 import time
 from collections import OrderedDict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Header
+from fastapi import FastAPI, HTTPException, Header, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from vibesop._version import __version__
@@ -43,14 +52,7 @@ from vibesop.core.orchestration.verification_loop import (
 )
 from vibesop.core.routing.lightweight_api import LightweightRouter
 from vibesop.llm.magpie import create_magpie_provider, discover_magpie_base_url
-from vibesop.security.exceptions import UnsafeContentError
-from vibesop.security.scanner import SecurityScanner
-from vibesop.security.skill_auditor import (
-    AuditResult,
-    SkillSecurityAuditor,
-    ThreatLevel,
-    ThreatPattern,
-)
+from vibesop.security.skill_auditor import SkillSecurityAuditor
 from vibesop.utils.bundled import resolve_builtin_skills_dir
 
 logger = logging.getLogger(__name__)
@@ -58,11 +60,13 @@ logger = logging.getLogger(__name__)
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 3489
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_DEFAULT_ALLOWED_HTTP_HOSTS = ("127.0.0.1", "localhost", "::1", "testserver")
 _MAX_POOLED_ROUTERS = 16
 _DEFAULT_MAIN_MIN_CONFIDENCE = 0.72
 _DEFAULT_SUBAGENT_MIN_CONFIDENCE = 0.60
 _AVG_SKILL_PROMPT_TOKENS = 420
 _MAGPIE_PROBE_TTL_SECONDS = 60.0
+_LOCAL_PROVIDERS = frozenset({"ollama", "magpie"})
 
 __all__ = [
     "DEFAULT_HOST",
@@ -95,6 +99,18 @@ def validate_bind_host(
     return host.strip()
 
 
+def _extract_host_without_port(host_header: str) -> str:
+    raw = host_header.strip().lower()
+    if not raw:
+        return ""
+    if raw.startswith("["):
+        end = raw.find("]")
+        return raw[1:end] if end > 0 else raw
+    if ":" in raw:
+        return raw.split(":", 1)[0]
+    return raw
+
+
 def _truncate_utf8(text: str, max_bytes: int) -> str:
     """Truncate *text* to at most *max_bytes* UTF-8 bytes without splitting codepoints."""
     encoded = text.encode("utf-8")
@@ -120,61 +136,13 @@ def _build_allowed_skill_paths(project_root: Path) -> list[Path]:
     return paths
 
 
-def _audit_inline_content(content: str) -> AuditResult:
-    """Audit raw skill markdown content using canonical SkillSecurityAuditor rules."""
-    threats: list[ThreatPattern] = []
-    for pattern in SkillSecurityAuditor.THREAT_PATTERNS:
-        if pattern.matches(content):
-            threats.append(replace(pattern))
-    scanner = SecurityScanner()
-    try:
-        scan_result = scanner.scan(content)
-        if not scan_result.safe:
-            for scan_threat in scan_result.threats:
-                level_map = {
-                    "critical": ThreatLevel.CRITICAL,
-                    "high": ThreatLevel.HIGH,
-                    "medium": ThreatLevel.MEDIUM,
-                    "low": ThreatLevel.LOW,
-                }
-                level = level_map.get(str(scan_threat.risk_level).lower(), ThreatLevel.HIGH)
-                threats.append(
-                    ThreatPattern(
-                        name=scan_threat.type.value,
-                        pattern=scan_threat.type.value,
-                        level=level,
-                        category="scanner_detected",
-                        description=scan_threat.description or "Detected by scanner",
-                    )
-                )
-    except UnsafeContentError:
-        return AuditResult(
-            is_safe=False,
-            risk_level=ThreatLevel.CRITICAL,
-            reason="Unsafe content detected by scanner",
-        )
-
-    if not threats:
-        return AuditResult(is_safe=True, risk_level=ThreatLevel.SAFE, reason="No threats detected")
-
-    order = [
-        ThreatLevel.SAFE,
-        ThreatLevel.LOW,
-        ThreatLevel.MEDIUM,
-        ThreatLevel.HIGH,
-        ThreatLevel.CRITICAL,
-    ]
-    highest = max(threats, key=lambda t: order.index(t.level)).level
-    is_safe = highest not in (ThreatLevel.CRITICAL, ThreatLevel.HIGH)
-    reason = f"Detected {len(threats)} threat(s), highest={highest.value}"
-    return AuditResult(is_safe=is_safe, threats=threats, risk_level=highest, reason=reason)
-
-
 def _has_explicit_cloud_llm_key() -> bool:
+    explicit_provider = os.getenv("VIBE_LLM_PROVIDER", "").strip().lower()
+    if explicit_provider and explicit_provider not in _LOCAL_PROVIDERS:
+        return True
     return any(
         os.getenv(k)
         for k in (
-            "VIBE_LLM_PROVIDER",
             "ANTHROPIC_API_KEY",
             "OPENAI_API_KEY",
             "DEEPSEEK_API_KEY",
@@ -218,6 +186,12 @@ class VerifyDeliveryRequest(BaseModel):
 
 
 @dataclass
+class _PooledRouter:
+    router: LightweightRouter
+    lock: threading.Lock
+
+
+@dataclass
 class _TelemetryCounters:
     total_routes: int = 0
     matched_routes: int = 0
@@ -252,13 +226,13 @@ class GatewayState:
         )
         self.started_at = time.monotonic()
         self._lock = threading.Lock()
-        self._routers: OrderedDict[tuple[Path, bool], LightweightRouter] = OrderedDict()
+        self._routers: OrderedDict[tuple[Path, bool], _PooledRouter] = OrderedDict()
         self._telemetry = _TelemetryCounters()
         self._magpie_url: str | None = None
         self._magpie_checked_at: float = 0.0
 
     def resolve_project_root(self, cwd: str | None) -> Path:
-        """Resolve and validate *cwd*, rejecting null bytes and out-of-bounds roots."""
+        """Resolve and validate *cwd*, rejecting null bytes, non-dirs, and out-of-bounds roots."""
         if not cwd or not cwd.strip():
             return self.default_project_root
         if "\x00" in cwd:
@@ -273,9 +247,9 @@ class GatewayState:
         ):
             raise HTTPException(status_code=403, detail="cwd outside allowed project roots")
 
-        if candidate.is_dir():
-            return candidate
-        return self.default_project_root
+        if not candidate.is_dir():
+            raise HTTPException(status_code=400, detail="cwd is not an existing directory")
+        return candidate
 
     def _maybe_magpie_base_url(self) -> str | None:
         if not self.magpie_auto or _has_explicit_cloud_llm_key():
@@ -293,7 +267,7 @@ class GatewayState:
             self._magpie_checked_at = now
             return discovered
 
-    def get_router(self, project_root: Path, *, allow_ai_triage: bool) -> LightweightRouter:
+    def _get_pooled_router(self, project_root: Path, *, allow_ai_triage: bool) -> _PooledRouter:
         key = (project_root, allow_ai_triage)
         with self._lock:
             existing = self._routers.get(key)
@@ -306,8 +280,6 @@ class GatewayState:
             allow_ai_triage=allow_ai_triage,
             orchestrate=False,
         )
-        # If AI triage is enabled and no explicit cloud API key is set, wire a
-        # live local Magpie gateway automatically for zero-key triage.
         if allow_ai_triage:
             magpie_url = self._maybe_magpie_base_url()
             if magpie_url:
@@ -318,17 +290,34 @@ class GatewayState:
                     except Exception as exc:
                         logger.debug("Auto-wiring Magpie LLM skipped: %s", exc)
 
+        entry = _PooledRouter(router=router, lock=threading.Lock())
         with self._lock:
-            self._routers[key] = router
+            existing = self._routers.get(key)
+            if existing is not None:
+                self._routers.move_to_end(key)
+                return existing
+            self._routers[key] = entry
             self._routers.move_to_end(key)
             while len(self._routers) > _MAX_POOLED_ROUTERS:
                 self._routers.popitem(last=False)
-        return router
+        return entry
+
+    def get_router(self, project_root: Path, *, allow_ai_triage: bool) -> LightweightRouter:
+        return self._get_pooled_router(project_root, allow_ai_triage=allow_ai_triage).router
 
     def route(self, req: RouteRequest) -> dict[str, Any]:
+        """Route a query and return audited skill excerpt + telemetry.
+
+        Note: ``cache_match`` reports AI-triage persistent cache match mode
+        (``"exact"``, ``"similar"``, ``"semantic"``) and is ``""`` when AI
+        triage is disabled or matched by deterministic layers.
+        """
         t0 = time.monotonic()
         project_root = self.resolve_project_root(req.cwd)
-        use_ai = self.allow_ai_triage if req.allow_ai_triage is None else req.allow_ai_triage
+        # Server allow_ai_triage is a strict ceiling; requests may narrow, never widen.
+        use_ai = self.allow_ai_triage and (
+            True if req.allow_ai_triage is None else req.allow_ai_triage
+        )
         is_subagent = req.kind.strip().lower() == "subagent"
         min_conf = (
             req.min_confidence
@@ -336,71 +325,70 @@ class GatewayState:
             else (_DEFAULT_SUBAGENT_MIN_CONFIDENCE if is_subagent else _DEFAULT_MAIN_MIN_CONFIDENCE)
         )
 
-        router = self.get_router(project_root, allow_ai_triage=use_ai)
+        pooled = self._get_pooled_router(project_root, allow_ai_triage=use_ai)
         ctx: dict[str, Any] = {}
         if req.session:
             ctx["conversation_id"] = req.session
-        raw = router.route(req.query, context=ctx or None)
-
-        skill_id = str(raw.get("skill_id", "") or "")
-        confidence = float(raw.get("confidence", 0.0) or 0.0)
-        layer = str(raw.get("layer", "") or "")
-        mode = str(raw.get("mode", "no_match") or "no_match")
-        cache_match = str(raw.get("cache_match", "") or "")
-
-        matched = (
-            mode == "single"
-            and bool(skill_id)
-            and skill_id != "fallback-llm"
-            and confidence >= min_conf
-        )
 
         skill_name = ""
         skill_file = ""
+        candidate_count = 0
+
+        with pooled.lock:
+            router = pooled.router
+            raw = router.route(req.query, context=ctx or None)
+            skill_id = str(raw.get("skill_id", "") or "")
+            confidence = float(raw.get("confidence", 0.0) or 0.0)
+            layer = str(raw.get("layer", "") or "")
+            mode = str(raw.get("mode", "no_match") or "no_match")
+            cache_match = str(raw.get("cache_match", "") or "")
+
+            matched = (
+                mode == "single"
+                and bool(skill_id)
+                and skill_id != "fallback-llm"
+                and confidence >= min_conf
+            )
+
+            underlying = getattr(router, "_router", None)
+            if underlying is not None:
+                cm = getattr(underlying, "_candidate_manager", None)
+                if cm is not None:
+                    try:
+                        candidates = cm.get_cached_candidates()
+                        candidate_count = len(candidates)
+                        if matched:
+                            target = next(
+                                (
+                                    c
+                                    for c in candidates
+                                    if str(c.get("id", "")).lower() == skill_id.lower()
+                                ),
+                                None,
+                            )
+                            if target is not None:
+                                skill_name = str(target.get("name", "") or "")
+                                skill_file = str(target.get("source_file", "") or "")
+                    except Exception as exc:
+                        logger.debug("Candidate metadata lookup skipped: %s", exc)
+
         excerpt = ""
         audit_passed = True
         blocked_reason = ""
-        candidate_count = 0
-
-        underlying = getattr(router, "_router", None)
-        if underlying is not None:
-            cm = getattr(underlying, "_candidate_manager", None)
-            if cm is not None:
-                try:
-                    candidates = cm.get_candidates()
-                    candidate_count = len(candidates)
-                    if matched:
-                        target = next(
-                            (
-                                c
-                                for c in candidates
-                                if str(c.get("id", "")).lower() == skill_id.lower()
-                            ),
-                            None,
-                        )
-                        if target is not None:
-                            skill_name = str(target.get("name", "") or "")
-                            skill_file = str(target.get("source_file", "") or "")
-                except Exception as exc:
-                    logger.debug("Candidate metadata lookup skipped: %s", exc)
-
         if matched and skill_file:
             skill_path = Path(skill_file)
             auditor = SkillSecurityAuditor(
                 allowed_paths=_build_allowed_skill_paths(project_root),
                 project_root=project_root,
             )
-            audit = auditor.audit_skill_file(skill_path)
+            # Single-read audit + excerpt extraction eliminates TOCTOU race.
+            audit, raw_text = auditor.audit_skill_file_with_content(skill_path)
             if not audit.is_safe:
                 matched = False
                 audit_passed = False
                 blocked_reason = audit.reason or f"Security audit failed ({audit.risk_level.value})"
-            else:
-                try:
-                    raw_text = skill_path.read_text(encoding="utf-8")
-                    excerpt = _truncate_utf8(raw_text.strip(), req.max_bytes)
-                except OSError as exc:
-                    logger.debug("Could not read audited skill file %s: %s", skill_path, exc)
+            elif raw_text:
+                excerpt = _truncate_utf8(raw_text.strip(), req.max_bytes)
 
         tokens_saved = max(0, (candidate_count - 1) * _AVG_SKILL_PROMPT_TOKENS) if matched else 0
 
@@ -428,7 +416,7 @@ class GatewayState:
             "skill_file": Path(skill_file).as_posix() if matched and skill_file else "",
             "confidence": round(confidence, 4) if matched else 0.0,
             "layer": layer if matched else "no_match",
-            "cache_match": cache_match,
+            "cache_match": cache_match if matched else "",
             "excerpt": excerpt if matched else "",
             "audit_passed": audit_passed,
             "blocked_reason": blocked_reason,
@@ -453,18 +441,20 @@ class GatewayState:
         if not req.path and not req.content:
             raise HTTPException(status_code=400, detail="Provide 'path' or 'content'")
 
-        if req.content is not None:
-            return _audit_inline_content(req.content).to_dict()
-
-        assert req.path is not None
-        if "\x00" in req.path:
-            raise HTTPException(status_code=400, detail="Invalid skill path")
         project_root = self.resolve_project_root(req.cwd)
         auditor = SkillSecurityAuditor(
             allowed_paths=_build_allowed_skill_paths(project_root),
             project_root=project_root,
         )
-        return auditor.audit_skill_file(Path(req.path)).to_dict()
+        if req.content is not None:
+            return auditor.audit_content(req.content).to_dict()
+
+        assert req.path is not None
+        if "\x00" in req.path:
+            raise HTTPException(status_code=400, detail="Invalid skill path")
+        raw_path = Path(req.path).expanduser()
+        target_path = raw_path if raw_path.is_absolute() else (project_root / raw_path)
+        return auditor.audit_skill_file(target_path).to_dict()
 
     def verify_delivery(self, req: VerifyDeliveryRequest) -> dict[str, Any]:
         verified = is_verified_success(req.output)
@@ -479,14 +469,17 @@ class GatewayState:
         plan_summary: dict[str, Any] | None = None
         if req.plan_id:
             project_root = self.resolve_project_root(req.cwd)
-            tracker = PlanTracker(project_root / ".vibe" / "execution_plans.jsonl")
-            plan = tracker.get(req.plan_id)
-            if plan is not None:
-                plan_summary = {
-                    "plan_id": plan.plan_id,
-                    "status": plan.status.value,
-                    "step_count": len(plan.steps),
-                }
+            vibe_dir = project_root / ".vibe"
+            plans_file = vibe_dir / "execution_plans.jsonl"
+            if plans_file.is_file():
+                tracker = PlanTracker(storage_dir=vibe_dir)
+                plan = tracker.get_plan(req.plan_id)
+                if plan is not None:
+                    plan_summary = {
+                        "plan_id": plan.plan_id,
+                        "status": plan.status.value,
+                        "step_count": len(plan.steps),
+                    }
 
         return {
             "outcome": outcome,
@@ -498,7 +491,7 @@ class GatewayState:
     def stats(self) -> dict[str, Any]:
         with self._lock:
             t = self._telemetry
-            routers_snapshot = list(self._routers.values())
+            routers_snapshot = [entry.router for entry in self._routers.values()]
             telemetry = {
                 "total_routes": t.total_routes,
                 "matched_routes": t.matched_routes,
@@ -560,6 +553,7 @@ def create_app(
     magpie_auto: bool = True,
     auth_token: str | None = None,
     allowed_roots: tuple[Path, ...] | None = None,
+    allowed_http_hosts: tuple[str, ...] | None = _DEFAULT_ALLOWED_HTTP_HOSTS,
 ) -> FastAPI:
     """Build the FastAPI companion gateway application."""
     state = GatewayState(
@@ -572,13 +566,31 @@ def create_app(
     app = FastAPI(title="VibeSOP Companion Gateway", version=__version__)
     app.state.gateway = state
 
+    allowed_hosts_set = (
+        frozenset(h.strip().lower().strip("[]") for h in allowed_http_hosts)
+        if allowed_http_hosts is not None
+        else None
+    )
+
+    @app.middleware("http")
+    async def _dns_rebinding_guard(request: Request, call_next: Any) -> Any:
+        if allowed_hosts_set is not None:
+            host_header = request.headers.get("host", "")
+            hostname = _extract_host_without_port(host_header)
+            if hostname and hostname not in allowed_hosts_set:
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": f"Forbidden Host header: {hostname}"},
+                )
+        return await call_next(request)
+
     def _require_auth(authorization: str | None) -> None:
         if not state.auth_token:
             return
         if not authorization or not authorization.startswith("Bearer "):
             raise HTTPException(status_code=401, detail="Missing bearer token")
         supplied = authorization[len("Bearer ") :].strip()
-        if not hmac.compare_digest(supplied, state.auth_token):
+        if not hmac.compare_digest(supplied.encode("utf-8"), state.auth_token.encode("utf-8")):
             raise HTTPException(status_code=401, detail="Invalid bearer token")
 
     @app.get("/health")

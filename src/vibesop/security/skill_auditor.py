@@ -333,35 +333,81 @@ class SkillSecurityAuditor:
         pack_path: Path | None = None,
     ) -> AuditResult:
         """Audit a skill file for security threats."""
-        threats = []
+        result, _ = self.audit_skill_file_with_content(
+            skill_path,
+            pack_name=pack_name,
+            source_url=source_url,
+            pack_path=pack_path,
+        )
+        return result
+
+    def audit_skill_file_with_content(
+        self,
+        skill_path: Path,
+        pack_name: str | None = None,
+        source_url: str | None = None,
+        pack_path: Path | None = None,
+    ) -> tuple[AuditResult, str]:
+        """Validate path, read file once (no TOCTOU), audit content, and return ``(result, content)``.
+
+        Returns empty string as content whenever ``result.is_safe`` is False.
+        """
         skill_path = Path(skill_path)
 
         # 1. Path validation
         try:
             self._validate_path(skill_path)
         except (PathTraversalError, ValueError) as e:
-            return AuditResult(
-                is_safe=False,
-                risk_level=ThreatLevel.CRITICAL,
-                reason=f"Path validation failed: {e}",
+            return (
+                AuditResult(
+                    is_safe=False,
+                    risk_level=ThreatLevel.CRITICAL,
+                    reason=f"Path validation failed: {e}",
+                ),
+                "",
             )
 
-        # 2. Read content
+        # 2. Read content once
         if not skill_path.exists():
-            return AuditResult(
-                is_safe=False,
-                risk_level=ThreatLevel.CRITICAL,
-                reason="Skill file not found",
+            return (
+                AuditResult(
+                    is_safe=False,
+                    risk_level=ThreatLevel.CRITICAL,
+                    reason="Skill file not found",
+                ),
+                "",
             )
 
         try:
             content = skill_path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as e:
-            return AuditResult(
-                is_safe=False,
-                risk_level=ThreatLevel.HIGH,
-                reason=f"Failed to read skill file: {e}",
+            return (
+                AuditResult(
+                    is_safe=False,
+                    risk_level=ThreatLevel.HIGH,
+                    reason=f"Failed to read skill file: {e}",
+                ),
+                "",
             )
+
+        result = self.audit_content(
+            content,
+            pack_name=pack_name,
+            source_url=source_url,
+            pack_path=pack_path,
+        )
+        return result, (content if result.is_safe else "")
+
+    def audit_content(
+        self,
+        content: str,
+        *,
+        pack_name: str | None = None,
+        source_url: str | None = None,
+        pack_path: Path | None = None,
+    ) -> AuditResult:
+        """Canonical threat-pattern + SecurityScanner audit on raw skill markdown content."""
+        threats: list[ThreatPattern] = []
 
         # 3. Scan with threat patterns. Copy each match (dataclasses.replace)
         # so the trust-downgrade below mutates a per-audit copy, NEVER the
