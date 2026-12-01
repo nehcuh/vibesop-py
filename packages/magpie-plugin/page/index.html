@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>VibeSOP · Magpie Skill Router</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #0b1120;
+      --card: #111827;
+      --border: #1f2937;
+      --text: #f3f4f6;
+      --muted: #9ca3af;
+      --accent: #38bdf8;
+      --ok: #34d399;
+      --warn: #fbbf24;
+      --err: #f87171;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f8fafc;
+        --card: #ffffff;
+        --border: #e2e8f0;
+        --text: #0f172a;
+        --muted: #64748b;
+        --accent: #0284c7;
+        --ok: #059669;
+        --warn: #d97706;
+        --err: #dc2626;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px;
+      font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    .wrap { max-width: 820px; margin: 0 auto; }
+    .header { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 16px; }
+    h1 { margin: 0; font-size: 18px; }
+    .sub { color: var(--muted); font-size: 13px; margin-top: 2px; }
+    .badge { padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; border: 1px solid var(--border); }
+    .badge.ok { color: var(--ok); border-color: var(--ok); }
+    .badge.err { color: var(--err); border-color: var(--err); }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin: 16px 0; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+    .label { font-size: 12px; color: var(--muted); }
+    .value { font-size: 22px; font-weight: 700; margin-top: 4px; }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    input[type="text"] {
+      flex: 1;
+      min-width: 220px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+    }
+    button {
+      padding: 8px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--accent);
+      background: var(--accent);
+      color: #fff;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+    .note { color: var(--muted); font-size: 12px; margin-top: 10px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="header">
+      <div>
+        <h1>VibeSOP Skill Router &amp; Sub-Agent Adapter</h1>
+        <div class="sub">Prompt-Cache-Safe 网关技能路由 · 子智能体精准 SOP 适配 · 安全审计与确定性验收</div>
+      </div>
+      <span id="status-badge" class="badge">检查中…</span>
+    </div>
+
+    <div class="card">
+      <div class="row">
+        <input id="daemon-url" type="text" value="http://127.0.0.1:3489" aria-label="VibeSOP Daemon URL" />
+        <button id="btn-refresh" type="button">测试连接 / 刷新统计</button>
+      </div>
+      <div class="note">
+        本机伴侣服务启动命令：<code>vibe serve --port 3489</code>（若未启动，插件将自动退避并在离线时走内置快速路径，绝不阻塞请求）。
+      </div>
+    </div>
+
+    <div class="grid">
+      <div class="card"><div class="label">路由命中率</div><div id="m-match-rate" class="value">—</div></div>
+      <div class="card"><div class="label">估算节省 Input Tokens</div><div id="m-tokens-saved" class="value">—</div></div>
+      <div class="card"><div class="label">子智能体命中 / 总请求</div><div id="m-subagent" class="value">—</div></div>
+      <div class="card"><div class="label">跨进程缓存命中率</div><div id="m-cache-rate" class="value">—</div></div>
+      <div class="card"><div class="label">技能采纳率 (onResponse)</div><div id="m-adoption" class="value">—</div></div>
+      <div class="card"><div class="label">拦截不安全技能</div><div id="m-blocked" class="value">—</div></div>
+    </div>
+
+    <div class="card">
+      <div class="label">MCP 工具入口（通过 Magpie <code>/mcp/magpie/tools</code> 自动暴露给所有 Agent）</div>
+      <ul>
+        <li><code>vibesop_route_skill</code> — 单任务/子智能体精准技能路由（带安全审计与有界摘要）</li>
+        <li><code>vibesop_audit_skill</code> — 静态提示词注入与外泄扫描（<code>SkillSecurityAuditor</code>）</li>
+        <li><code>vibesop_verify_delivery</code> — Default-Deny 确定性验收与 <code>PlanTracker</code> 状态检查</li>
+      </ul>
+    </div>
+  </div>
+  <script type="module" src="./page.js"></script>
+</body>
+</html>

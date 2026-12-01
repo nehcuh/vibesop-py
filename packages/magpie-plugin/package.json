@@ -1,0 +1,60 @@
+{
+  "name": "@vibesop/magpie-plugin",
+  "version": "0.1.0",
+  "description": "Dynamic task-to-skill routing, sub-agent SOP adaptation, skill security auditing, and deterministic delivery verification for Magpie.",
+  "type": "module",
+  "license": "MIT",
+  "main": "./tools.mjs",
+  "files": [
+    "protocol.mjs",
+    "vibesop.hooks.mjs",
+    "tools.mjs",
+    "local-engine.mjs",
+    "page",
+    "README.md"
+  ],
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "magpie-hooks",
+    "magpie-tools",
+    "vibesop",
+    "skill-routing",
+    "subagent"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nehcuh/vibesop-py.git",
+    "directory": "packages/magpie-plugin"
+  },
+  "magpie": {
+    "name": "VibeSOP",
+    "hooks": "./vibesop.hooks.mjs",
+    "page": {
+      "title": "VibeSOP",
+      "titles": {
+        "zh": "VibeSOP 技能路由"
+      },
+      "file": "page/index.html",
+      "icon": "page/icon.svg"
+    },
+    "options": {
+      "enabled": true,
+      "daemonUrl": "http://127.0.0.1:3489",
+      "authTokenEnv": "VIBE_SERVE_TOKEN",
+      "gatewayTimeoutMs": 1200,
+      "backoffMs": 30000,
+      "subagentOnly": false,
+      "minConfidenceMain": 0.72,
+      "minConfidenceSubagent": 0.6,
+      "maxBytes": 3200,
+      "allowAiTriage": false,
+      "observeAdoption": true,
+      "trustRemote": false,
+      "localFallback": true
+    }
+  },
+  "scripts": {
+    "test": "node --test ./*.test.mjs"
+  }
+}
