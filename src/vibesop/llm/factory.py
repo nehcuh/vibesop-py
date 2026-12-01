@@ -13,11 +13,11 @@ from vibesop.llm.ollama import OllamaProvider
 from vibesop.llm.openai import OpenAIProvider
 from vibesop.llm.span_wrapped import SpanWrappedProvider
 
-ProviderType = Literal["anthropic", "openai", "ollama", "deepseek", "kimi", "zhipu"]
+ProviderType = Literal["anthropic", "openai", "ollama", "deepseek", "kimi", "zhipu", "magpie"]
 
 # Valid providers for input validation
 _VALID_PROVIDERS: frozenset[str] = frozenset(
-    ["anthropic", "openai", "ollama", "deepseek", "kimi", "zhipu"]
+    ["anthropic", "openai", "ollama", "deepseek", "kimi", "zhipu", "magpie"]
 )
 
 # OpenAI-compatible providers — all routed through OpenAIProvider
@@ -63,6 +63,10 @@ def create_provider(
         resolved_key = api_key
         resolved_base = base_url or os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
         return SpanWrappedProvider(OllamaProvider(api_key=resolved_key, base_url=resolved_base))
+    if provider == "magpie":
+        from vibesop.llm.magpie import create_magpie_provider
+
+        return create_magpie_provider(api_key=api_key, base_url=base_url)
 
     # OpenAI and all OpenAI-compatible providers
     resolved_key = api_key
@@ -107,6 +111,9 @@ def detect_provider_from_env() -> ProviderType:
         env_key = f"{provider_name.upper()}_API_KEY"
         if os.getenv(env_key):
             return cast("ProviderType", provider_name)
+
+    if os.getenv("VIBE_MAGPIE_URL") or os.getenv("MAGPIE_API_KEY"):
+        return "magpie"
 
     return "ollama"
 

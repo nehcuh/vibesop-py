@@ -236,12 +236,15 @@ class LightweightRouter:
                 }
             )
 
+        meta = getattr(primary, "metadata", None)
+        cache_match = str(meta.get("cache_match", "")) if isinstance(meta, dict) else ""
         return {
             "mode": "single",
             "skill_id": primary.skill_id,
             "confidence": primary.confidence,
             "reasoning": getattr(primary, "reasoning", ""),
             "layer": primary.layer.value if hasattr(primary, "layer") else "",
+            "cache_match": cache_match,
             "alternatives": alternatives[:5],
         }
 
