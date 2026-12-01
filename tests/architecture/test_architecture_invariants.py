@@ -1128,3 +1128,51 @@ class TestArchivedOrchestrationBoundaryInvariants:
         for factory in factories:
             with pytest.warns(DeprecationWarning, match="ADR-007"):
                 factory()
+
+
+class TestUnifiedEmbeddingBackendAndVectorStoreInvariants:
+    """Item 2: Only core/embedding_loader.py may import fastembed or sentence_transformers,
+    and only core/vector_store.py may directly persist .npz vector archives."""
+
+    def test_no_direct_fastembed_or_sentence_transformer_imports_outside_loader(self) -> None:
+        offenders: list[str] = []
+        allowed = SRC_ROOT / "core" / "embedding_loader.py"
+        for py_file in sorted(SRC_ROOT.rglob("*.py")):
+            if py_file == allowed:
+                continue
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.module:
+                    if node.module.startswith(("fastembed", "sentence_transformers")):
+                        offenders.append(
+                            f"{py_file.relative_to(SRC_ROOT)}:{node.lineno} ({node.module})"
+                        )
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name.startswith(("fastembed", "sentence_transformers")):
+                            offenders.append(
+                                f"{py_file.relative_to(SRC_ROOT)}:{node.lineno} ({alias.name})"
+                            )
+        assert not offenders, (
+            "All fastembed and sentence_transformers imports must route through "
+            f"core/embedding_loader.py: {offenders}"
+        )
+
+    def test_only_local_vector_store_calls_np_savez(self) -> None:
+        offenders: list[str] = []
+        allowed = SRC_ROOT / "core" / "vector_store.py"
+        for py_file in sorted(SRC_ROOT.rglob("*.py")):
+            if py_file == allowed:
+                continue
+            text = py_file.read_text(encoding="utf-8")
+            if "savez" in text:
+                offenders.append(str(py_file.relative_to(SRC_ROOT)))
+        assert not offenders, (
+            f"Persistent .npz vector storage must use core/vector_store.py:LocalVectorStore: {offenders}"
+        )
+
+    def test_observability_embedding_cache_uses_local_vector_store(self) -> None:
+        target = SRC_ROOT / "core" / "observability" / "embedding.py"
+        imports = _imported_from(target)
+        assert ("vibesop.core.vector_store", "LocalVectorStore") in imports
+        assert '.with_suffix(".npz.tmp")' not in target.read_text(encoding="utf-8")

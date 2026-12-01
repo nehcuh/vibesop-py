@@ -29,14 +29,15 @@ here even though contention is low.
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
 import threading
 from pathlib import Path
 
 import numpy as np
 
+from vibesop.core.embedding_loader import encode_texts, get_cached_fastembed_model
 from vibesop.core.observability.task_id import normalize_query
+from vibesop.core.vector_store import LocalVectorStore
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +71,7 @@ class EmbeddingCache:
         self._dim = dim
         self._model: object | None = None
         self._lock = threading.Lock()
+        self._store = LocalVectorStore(self._cache_path, model_id=self._model_id)
         self._cache: dict[str, np.ndarray] = {}
         self._load()
 
@@ -129,29 +131,26 @@ class EmbeddingCache:
         return h.hexdigest()[:16]
 
     def _compute(self, query: str) -> np.ndarray | None:
-        """Compute embedding via FastEmbed. Returns ``None`` if library missing."""
-        if self._model is None:
+        """Compute embedding via canonical unified backend (FastEmbed → SentenceTransformer)."""
+        if self._model is not None:
             try:
-                from fastembed import TextEmbedding
-            except ImportError:
-                logger.debug(
-                    "fastembed not installed; embedding cache disabled for %r",
-                    self._model_name,
-                )
-                return None
-            try:
-                self._model = TextEmbedding(model_name=self._model_name)
+                vecs = list(self._model.embed([query]))  # type: ignore[union-attr]
+                return np.asarray(vecs[0], dtype=np.float32) if vecs else None
             except Exception as exc:
-                logger.warning("fastembed model %r failed to load: %s", self._model_name, exc)
+                logger.warning("embedding computation failed for query: %s", exc)
                 return None
         try:
+            self._model = get_cached_fastembed_model(self._model_name)
             vecs = list(self._model.embed([query]))  # type: ignore[union-attr]
+            return np.asarray(vecs[0], dtype=np.float32) if vecs else None
+        except ImportError:
+            # FastEmbed not installed — fall back cleanly to unified encoder
+            # (tries cached SentenceTransformer, returns None if absent).
+            encoded = encode_texts([query], model_name=self._model_name, prefer_fastembed=False)
+            return np.asarray(encoded[0], dtype=np.float32) if encoded else None
         except Exception as exc:
-            logger.warning("embedding computation failed for query: %s", exc)
+            logger.warning("fastembed model %r failed to load: %s", self._model_name, exc)
             return None
-        if not vecs:
-            return None
-        return np.asarray(vecs[0], dtype=np.float32)
 
     def _compute_batch(self, queries: list[str]) -> list[np.ndarray | None]:
         """Compute embeddings for a batch. Default: per-query fallback.
@@ -163,106 +162,21 @@ class EmbeddingCache:
         return [self._compute(q) for q in queries]
 
     def _load(self) -> None:
-        """Load cache from disk if it exists and model_id matches."""
-        if not self._cache_path.exists():
-            return
-        try:
-            npz = np.load(self._cache_path, allow_pickle=False)
-            meta_arr = npz["metadata"]
-            meta_str = meta_arr.item() if meta_arr.ndim == 0 else str(meta_arr[0])
-            meta = json.loads(meta_str)
-            if meta.get("model_id") != self._model_id:
-                logger.info(
-                    "embedding cache model_id mismatch (stored=%s, current=%s); "
-                    "treating as cold cache",
-                    meta.get("model_id"),
-                    self._model_id,
-                )
-                return
-            keys = [str(k) for k in npz["keys"].tolist()]
-            vectors = npz["vectors"]
-            if len(keys) != vectors.shape[0]:
-                logger.warning(
-                    "embedding cache shape mismatch: %d keys vs %d vectors; ignoring",
-                    len(keys),
-                    vectors.shape[0],
-                )
-                return
-            for k, v in zip(keys, vectors, strict=False):
-                self._cache[k] = np.asarray(v, dtype=np.float32)
-        except (KeyError, ValueError, OSError) as exc:
-            logger.warning("embedding cache load failed (%s); starting cold", exc)
-
-    def _flush_locked(self) -> None:
-        """Persist cache. Caller must hold ``self._lock``.
-
-        Uses ``cross_process_lock`` on a sidecar ``.lock`` file for
-        cross-process safety — same helper SpanWriter uses. Re-reads
-        the cache under the lock to pick up entries added by other
-        processes since our last ``_load()`` (RMW pattern).
-
-        OSError policy: if the lock cannot be acquired (e.g. read-only
-        filesystem), log a warning and skip the flush. The new entry
-        stays in-memory for this process; the next ``embed()`` that
-        triggers a flush will retry. Lost updates are tolerable because
-        embeddings are deterministic.
-        """
-        if not self._cache:
-            return
-        self._cache_path.parent.mkdir(parents=True, exist_ok=True)
-        lock_path = self._cache_path.with_suffix(".npz.lock")
-        try:
-            from vibesop.utils.file_lock import cross_process_lock
-
-            with cross_process_lock(lock_path):
-                self._merge_external_locked()
-                if not self._cache:
-                    return
-                self._write_file()
-        except OSError as exc:
-            logger.warning(
-                "embedding cache flush skipped (lock failed: %s); entry remains in-memory",
-                exc,
-            )
-
-    def _write_file(self) -> None:
-        """Atomically write current ``_cache`` to ``_cache_path``."""
-        tmp_path = self._cache_path.with_suffix(".npz.tmp")
-        keys = list(self._cache.keys())
-        if not keys:
-            return
-        vectors = np.stack([self._cache[k] for k in keys]).astype(np.float32)
-        metadata = np.array(
-            json.dumps({"model_id": self._model_id, "version": 1, "count": len(keys)})
-        )
-        keys_arr = np.array(keys, dtype="<U16")
-        # Open the file handle ourselves so numpy doesn't append .npz to tmp_path.
-        with tmp_path.open("wb") as fh:
-            np.savez(fh, metadata=metadata, keys=keys_arr, vectors=vectors)
-        tmp_path.replace(self._cache_path)
+        """Load cache from disk via canonical LocalVectorStore."""
+        self._cache = self._store.load()
 
     def _merge_external_locked(self) -> None:
-        """Re-read cache file and merge any new keys. Caller holds the flock.
+        """Merge entries written by other processes into in-memory cache."""
+        disk = self._store.load()
+        for key, vec in disk.items():
+            if key not in self._cache:
+                self._cache[key] = vec
 
-        Only adds keys we don't already have — never overwrites our own
-        freshly-computed entries (they are authoritative for our process).
-        """
-        if not self._cache_path.exists():
+    def _flush_locked(self) -> None:
+        """Persist cache atomically via canonical LocalVectorStore. Caller holds ``self._lock``."""
+        if not self._cache:
             return
-        try:
-            npz = np.load(self._cache_path, allow_pickle=False)
-            meta_arr = npz["metadata"]
-            meta_str = meta_arr.item() if meta_arr.ndim == 0 else str(meta_arr[0])
-            meta = json.loads(meta_str)
-            if meta.get("model_id") != self._model_id:
-                return
-            keys = [str(k) for k in npz["keys"].tolist()]
-            vectors = npz["vectors"]
-            for k, v in zip(keys, vectors, strict=False):
-                if k not in self._cache:
-                    self._cache[k] = np.asarray(v, dtype=np.float32)
-        except (KeyError, ValueError, OSError):
-            return
+        self._cache = self._store.merge_and_save(self._cache)
 
 
 def get_embedding_cache() -> EmbeddingCache:

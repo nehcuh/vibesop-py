@@ -358,6 +358,8 @@ def _no_real_embedding_model(
         yield
         return
     monkeypatch.setitem(sys.modules, "sentence_transformers", None)
+    if request.node.name != "test_default_model_name_is_supported_by_fastembed":
+        monkeypatch.setitem(sys.modules, "fastembed", None)
     yield
 
 

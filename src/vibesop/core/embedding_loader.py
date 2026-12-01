@@ -27,12 +27,25 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections.abc import Sequence
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_EMBEDDING_MODEL = "paraphrase-multilingual-MiniLM-L12-v2"
+FASTEMBED_MODEL_ALIASES: dict[str, str] = {
+    "paraphrase-multilingual-MiniLM-L12-v2": (
+        "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+    ),
+}
+
 __all__ = [
+    "DEFAULT_EMBEDDING_MODEL",
+    "FASTEMBED_MODEL_ALIASES",
+    "clear_embedding_model_cache",
     "clear_sentence_transformer_cache",
+    "encode_texts",
+    "get_cached_fastembed_model",
     "get_cached_sentence_transformer",
     "load_sentence_transformer",
 ]
@@ -41,12 +54,97 @@ _MODEL_CACHE: dict[str, tuple[Any, Any]] = {}
 _MODEL_CACHE_LOCK = threading.Lock()
 _MODEL_KEY_LOCKS: dict[str, threading.Lock] = {}
 
+_FASTEMBED_CACHE: dict[str, tuple[Any, Any]] = {}
+_FASTEMBED_CACHE_LOCK = threading.Lock()
+_FASTEMBED_KEY_LOCKS: dict[str, threading.Lock] = {}
+
 
 def clear_sentence_transformer_cache() -> None:
-    """Clear the process-level SentenceTransformer singleton cache."""
+    """Clear process-level cached embedding models (SentenceTransformer & FastEmbed)."""
     with _MODEL_CACHE_LOCK:
         _MODEL_CACHE.clear()
         _MODEL_KEY_LOCKS.clear()
+    with _FASTEMBED_CACHE_LOCK:
+        _FASTEMBED_CACHE.clear()
+        _FASTEMBED_KEY_LOCKS.clear()
+
+
+clear_embedding_model_cache = clear_sentence_transformer_cache
+
+
+def _get_fastembed_key_lock(model_name: str) -> threading.Lock:
+    with _FASTEMBED_CACHE_LOCK:
+        lock = _FASTEMBED_KEY_LOCKS.get(model_name)
+        if lock is None:
+            lock = threading.Lock()
+            _FASTEMBED_KEY_LOCKS[model_name] = lock
+        return lock
+
+
+def get_cached_fastembed_model(model_name: str = DEFAULT_EMBEDDING_MODEL) -> Any:
+    """Return a process-wide cached ``fastembed.TextEmbedding`` singleton.
+
+    Normalizes bare ``paraphrase-multilingual-MiniLM-L12-v2`` to the namespaced
+    ONNX id required by fastembed >= 0.8. Raises ``ImportError`` when fastembed
+    is not installed; failures are never cached.
+    """
+    from fastembed import TextEmbedding  # pyright: ignore[reportMissingImports]
+
+    resolved = FASTEMBED_MODEL_ALIASES.get(model_name, model_name)
+    with _FASTEMBED_CACHE_LOCK:
+        entry = _FASTEMBED_CACHE.get(resolved)
+        if entry is not None and entry[0] is TextEmbedding:
+            return entry[1]
+
+    key_lock = _get_fastembed_key_lock(resolved)
+    with key_lock:
+        with _FASTEMBED_CACHE_LOCK:
+            entry = _FASTEMBED_CACHE.get(resolved)
+            if entry is not None and entry[0] is TextEmbedding:
+                return entry[1]
+        model = TextEmbedding(model_name=resolved)
+        with _FASTEMBED_CACHE_LOCK:
+            _FASTEMBED_CACHE[resolved] = (TextEmbedding, model)
+            return model
+
+
+def encode_texts(
+    texts: Sequence[str],
+    *,
+    model_name: str = DEFAULT_EMBEDDING_MODEL,
+    prefer_fastembed: bool = True,
+) -> list[list[float]] | None:
+    """Canonical unified text encoder across FastEmbed (ONNX) and SentenceTransformer.
+
+    Tries the lightweight ONNX ``fastembed`` backend first (when ``prefer_fastembed``
+    is True and installed), falling back seamlessly to the cached
+    ``SentenceTransformer`` singleton. Returns ``None`` if neither optional
+    ``[semantic]`` backend is available or encoding fails (fail-open).
+    """
+    text_list = list(texts)
+    if not text_list:
+        return []
+
+    if prefer_fastembed:
+        try:
+            fe_model = get_cached_fastembed_model(model_name)
+            raw = list(fe_model.embed(text_list))
+            return [v.tolist() if hasattr(v, "tolist") else [float(x) for x in v] for v in raw]
+        except ImportError:
+            logger.debug("fastembed not installed; trying SentenceTransformer fallback")
+        except Exception as exc:
+            logger.debug("fastembed encode failed (%s); trying SentenceTransformer fallback", exc)
+
+    try:
+        st_model = get_cached_sentence_transformer(model_name)
+        raw_st = st_model.encode(text_list, show_progress_bar=False)
+        return [v.tolist() if hasattr(v, "tolist") else [float(x) for x in v] for v in raw_st]
+    except ImportError:
+        logger.debug("No optional embedding backend installed (fastembed / sentence-transformers)")
+        return None
+    except Exception as exc:
+        logger.debug("SentenceTransformer encode failed: %s", exc)
+        return None
 
 
 def _get_key_lock(model_name: str) -> threading.Lock:

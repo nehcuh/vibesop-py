@@ -35,6 +35,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from vibesop.core.embedding_loader import DEFAULT_EMBEDDING_MODEL
 from vibesop.core.matching.similarity import cosine_similarity_vectors
 from vibesop.core.matching.tokenizers import candidate_search_text
 
@@ -43,8 +44,20 @@ _cosine_similarity = cosine_similarity_vectors
 
 logger = logging.getLogger(__name__)
 
-MODEL_NAME = "paraphrase-multilingual-MiniLM-L12-v2"
+MODEL_NAME = DEFAULT_EMBEDDING_MODEL
 _HASH_LENGTH = 16
+
+
+class _FastEmbedEncodeAdapter:
+    """Thin adapter exposing SentenceTransformer's ``.encode()`` over FastEmbed."""
+
+    def __init__(self, model: Any) -> None:
+        self._model = model
+
+    def encode(self, texts: list[str], *, show_progress_bar: bool = False) -> list[Any]:
+        del show_progress_bar
+        return list(self._model.embed(texts))
+
 
 # Minimum cosine similarity for a recall candidate to enter the triage window.
 # paraphrase-multilingual-MiniLM-L12-v2 assigns roughly 0.1-0.3 cosine to
@@ -116,20 +129,40 @@ class EmbeddingRecall:
             return None
 
     def _get_model(self) -> Any | None:
-        """Lazy-load the model once per instance; failures are sticky."""
+        """Lazy-load the model once per instance; failures are sticky.
+
+        Uses the canonical process-level singleton from ``embedding_loader``:
+        tries ``SentenceTransformer`` first, and if the package is not
+        installed (``ImportError``) falls back to the cached ONNX ``fastembed``
+        singleton so ``[semantic]`` works with either backend.
+        """
         if self._model is not None:
             return self._model
         if self._model_failed:
             return None
-        try:
-            from vibesop.core.embedding_loader import get_cached_sentence_transformer
+        from vibesop.core.embedding_loader import (
+            get_cached_fastembed_model,
+            get_cached_sentence_transformer,
+        )
 
+        try:
             self._model = get_cached_sentence_transformer(MODEL_NAME)
+            return self._model
+        except ImportError as st_err:
+            logger.debug("sentence-transformers unavailable (%s); trying fastembed", st_err)
         except Exception as e:
             logger.debug("sentence-transformers unavailable for triage recall: %s", e)
             self._model_failed = True
             return None
-        return self._model
+
+        try:
+            fe_model = get_cached_fastembed_model(MODEL_NAME)
+            self._model = _FastEmbedEncodeAdapter(fe_model)
+            return self._model
+        except Exception as fe_err:
+            logger.debug("fastembed unavailable for triage recall: %s", fe_err)
+            self._model_failed = True
+            return None
 
     def _candidate_embeddings(
         self,
