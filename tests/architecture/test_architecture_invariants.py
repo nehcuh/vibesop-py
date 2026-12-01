@@ -1231,3 +1231,99 @@ class TestUnifiedEmbeddingBackendAndVectorStoreInvariants:
         assert ("vibesop.core.embedding_loader", "encode_texts") in imports
         assert ("vibesop.core.vector_store", "LocalVectorStore") in imports
         assert ("vibesop.core.matching.similarity", "cosine_similarity_vectors") in imports
+
+
+class TestMagpieGatewayAndPluginInvariants:
+    """ADR-008: Magpie LLM provider, local companion gateway (`vibe serve`), and
+    `packages/magpie-plugin/` must reuse canonical VibeSOP primitives, enforce
+    loopback-by-default security boundaries, and keep plugin manifests aligned."""
+
+    def test_gateway_server_reuses_canonical_routing_audit_and_plan_primitives(self) -> None:
+        from vibesop.gateway.server import DEFAULT_HOST, DEFAULT_PORT, validate_bind_host
+
+        server_path = SRC_ROOT / "gateway" / "server.py"
+        imports = _imported_from(server_path)
+        required_imports = {
+            ("vibesop.core.routing.lightweight_api", "LightweightRouter"),
+            ("vibesop.security.skill_auditor", "SkillSecurityAuditor"),
+            ("vibesop.core.orchestration.plan_tracker", "PlanTracker"),
+            ("vibesop.core.orchestration.verification_loop", "is_acceptance_failure"),
+            ("vibesop.core.orchestration.verification_loop", "is_verified_success"),
+        }
+        missing = required_imports - imports
+        assert not missing, (
+            f"vibesop.gateway.server must reuse canonical routing/audit/verification primitives, "
+            f"missing imports: {sorted(missing)}"
+        )
+
+        # Must never default to binding non-loopback interfaces
+        assert DEFAULT_HOST == "127.0.0.1"
+        assert DEFAULT_PORT == 3489
+        validate_bind_host("127.0.0.1", allow_remote=False)
+        try:
+            validate_bind_host("0.0.0.0", allow_remote=False)
+            raise AssertionError("validate_bind_host must reject 0.0.0.0 when allow_remote=False")
+        except ValueError:
+            pass
+
+    def test_magpie_provider_and_gateway_exports_and_loopback_guard(self, monkeypatch: Any) -> None:
+        import importlib
+
+        for mod_name in ("vibesop.llm.magpie", "vibesop.gateway", "vibesop.gateway.server"):
+            mod = importlib.import_module(mod_name)
+            exports = getattr(mod, "__all__", None)
+            assert isinstance(exports, list) and exports, (
+                f"{mod_name} must define non-empty __all__"
+            )
+            assert len(exports) == len(set(exports)), f"{mod_name}.__all__ contains duplicates"
+            for sym in exports:
+                assert hasattr(mod, sym), f"{mod_name}.__all__ exports missing symbol {sym}"
+
+        from vibesop.llm.magpie import discover_magpie_base_url
+
+        # Non-loopback VIBE_MAGPIE_URL must be rejected without probing (SSRF protection)
+        monkeypatch.setenv("VIBE_MAGPIE_URL", "http://169.254.169.254:80")
+        monkeypatch.delenv("VIBE_MAGPIE_ALLOW_REMOTE", raising=False)
+        assert discover_magpie_base_url() is None
+
+    def test_magpie_plugin_manifest_and_entry_files_valid(self) -> None:
+        import json
+
+        plugin_dir = SRC_ROOT.parents[1] / "packages" / "magpie-plugin"
+        manifest_path = plugin_dir / "package.json"
+        assert manifest_path.is_file(), "packages/magpie-plugin/package.json must exist"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+        assert manifest.get("name") == "@vibesop/vibesop"
+        assert manifest.get("type") == "module"
+        assert manifest.get("main") == "./tools.mjs"
+
+        magpie = manifest.get("magpie") or {}
+        assert magpie.get("hooks") == "./vibesop.hooks.mjs"
+        page = magpie.get("page") or {}
+        assert page.get("file") == "page/index.html"
+        service = page.get("service") or {}
+        assert service.get("port") == 3489
+        assert service.get("option") == "port"
+
+        declared_files = set(manifest.get("files") or [])
+        required_files = {
+            "protocol.mjs",
+            "local-engine.mjs",
+            "vibesop.hooks.mjs",
+            "tools.mjs",
+            "page",
+            "README.md",
+        }
+        assert required_files.issubset(declared_files), (
+            f"packages/magpie-plugin/package.json 'files' missing: {sorted(required_files - declared_files)}"
+        )
+        for rel in (
+            "protocol.mjs",
+            "local-engine.mjs",
+            "vibesop.hooks.mjs",
+            "tools.mjs",
+            "page/index.html",
+            "page/page.js",
+        ):
+            assert (plugin_dir / rel).is_file(), f"Missing plugin runtime file: {rel}"

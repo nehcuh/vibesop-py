@@ -11,6 +11,7 @@
 | [005](005-loop-command-target.md) | 2026-07-23 | LoopSpec.command_args as Flat Fourth Target | ✅ implemented |
 | [006](006-architecture-entropy-and-routing-consolidation.md) | 2026-11-30 | Architecture Entropy Governance, Cross-Process Routing Cache & Sub-Agent Adaptation | ✅ implemented |
 | [007](007-heavy-orchestration-archival-and-boundary.md) | 2026-12-01 | Heavy Orchestration Archival & 3-Tier Boundary (Adversarial Debate Resolution) | ✅ implemented |
+| [008](008-magpie-gateway-plugin-architecture.md) | 2026-12-01 | VibeSOP × Magpie 网关插件双引擎架构 | ✅ implemented |
 
 ## ADR Format
 

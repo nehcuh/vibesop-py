@@ -38,7 +38,9 @@ When implementing a feature or fixing a bug in VibeSOP, **always reuse the canon
 | **Prompt 链生成器（执行计划 → Prompt 文件）** | `vibesop.core.orchestration.prompt_chain_generator.PromptChainGenerator`（唯一 `PromptChainGenerator` 契约名，已接 CLI） | **已重命名并归档（9.0 移除）**：`vibesop.core.prompt_chain.generator.FeaturePhaseChainGenerator`（`vibesop.core.prompt_chain.PromptChainGenerator` 仅留弃用别名至 9.0） | `TestExceptionsAndPublicExportsInvariants` |
 | **重编排模块归档边界（ADR-007 三层边界）** | Tier 1 核心适配与 `.vibe/` 状态账本 / Tier 2 显式 Opt-In `orchestrate()` 接缝；归档清单见 `vibesop.core.orchestration._deprecation.ARCHIVED_ORCHESTRATION_MODULES` | **已归档并弃用（9.0 移除/迁出）**：`workflow_engine`、`tournament`、`reorchestrator`、`collaboration_protocol`、`agent_squad_composer`、`agent_capability`、`role_templates`、`parallel_scheduler`、`commands`（`PlanCommandHandler`）、`verifier`、`core/prompt_chain/`；禁止在 `hooks/`、`adapters/`、`core/routing/`、`cli/` 新增调用方 | `TestArchivedOrchestrationBoundaryInvariants` |
 | **路由配置字段（已废弃死配置清理）** | `vibesop.core.config.manager.RoutingConfig`（继承 `TolerantConfig`，自动容忍旧配置文件中的未知键） | **已废弃移除**：`default_strategy` 与 `degradation_fallback_always_ask`（禁止重新添加无消费方的死配置项） | `TestExceptionsAndPublicExportsInvariants` |
-| **自定义异常体系与公共导出** | `vibesop.core.exceptions`（权限异常用 `VibePermissionError`；13 个核心规范模块均显式声明无重复 `__all__`） | 不要在 `core/exceptions.py:__all__` 中遮蔽 Python 内置异常（`PermissionError` 兼容别名仅保留至 9.0）；新增异常必须加入 `__all__` | `TestExceptionsAndPublicExportsInvariants` |
+| **自定义异常体系与公共导出** | `vibesop.core.exceptions`（权限异常用 `VibePermissionError`；核心规范模块均显式声明无重复 `__all__`） | 不要在 `core/exceptions.py:__all__` 中遮蔽 Python 内置异常（`PermissionError` 兼容别名仅保留至 9.0）；新增异常必须加入 `__all__` | `TestExceptionsAndPublicExportsInvariants` |
+| **Magpie 本地网关 LLM Provider** | `vibesop.llm.magpie`（`discover_magpie_base_url`、`pick_magpie_triage_model`、`create_magpie_provider`、`read_magpie_port`；经 `vibesop.llm.factory` 注册为 `"magpie"`） | 禁止绕过回环守卫直接连接非回环 `VIBE_MAGPIE_URL`；不要在 `detect_provider_from_env()` 中隐式触发网络探测 | `TestMagpieGatewayAndPluginInvariants` |
+| **Magpie 伴生 HTTP 网关（`vibe serve`）** | `vibesop.gateway.server`（`create_app`、`GatewayState`、`DEFAULT_HOST`、`DEFAULT_PORT`、`validate_bind_host`；复用 `LightweightRouter`、`SkillSecurityAuditor`、`PlanTracker`、`is_verified_success`、`is_acceptance_failure`） | 禁止在 `gateway/` 中复制平行路由、审计或计划核验实现；默认绑定必须为回环 `127.0.0.1` 且校验 `Host` 头与 `allowed_roots` | `TestMagpieGatewayAndPluginInvariants` |
 
 ---
 
@@ -47,7 +49,8 @@ When implementing a feature or fixing a bug in VibeSOP, **always reuse the canon
 - **核心价值定位**：VibeSOP 是面向多宿主（Claude Code / Grok Build / Kimi Code / Pi / OpenCode）的 **任务到技能精准适配引擎（Task-to-Skill Adapter）+ 确定性验证与本地 `.vibe/` 状态账本**。
 - **单任务 vs 多步编排**：宿主或子智能体只需要“识别该加载哪个技能”时，一律走 `LightweightRouter` / `UnifiedRouter.route()` / `vibe route --json --minimal`（单任务快速路径，受跨进程 `TriageCache` 与 `TriageCircuitBreaker` 保护）；只有显式要求多步计划编排时才走 `UnifiedRouter.orchestrate()`；ADR-007 归档的重编排模块禁止接入核心热路径。
 - **决策与治理记录**：
-  - 架构决策记录：[ADR-006](../adr/006-architecture-entropy-and-routing-consolidation.md) · [ADR-007（重编排归档与三层边界）](../adr/007-heavy-orchestration-archival-and-boundary.md)
+  - 架构决策记录：[ADR-006](../adr/006-architecture-entropy-and-routing-consolidation.md) · [ADR-007（重编排归档与三层边界）](../adr/007-heavy-orchestration-archival-and-boundary.md) · [ADR-008（Magpie 网关插件双引擎架构）](../adr/008-magpie-gateway-plugin-architecture.md)
+  - Magpie 插件集成文档：[magpie-plugin.md](../integrations/magpie-plugin.md)
   - 架构熵摸底、Bug 清单与前后对比表：[entropy-audit-and-task-pool.md](../governance/entropy-audit-and-task-pool.md)
   - 批次进度与审查闭环日志：[entropy-progress.md](../governance/entropy-progress.md)
 
