@@ -6,9 +6,10 @@
  *
  * - Zero external dependencies (Node.js built-ins only, <10ms cold/warm).
  * - Safe bounded SKILL.md discovery (`MAX_DEPTH=3`, `MAX_SKILLS=250`,
- *   `MAX_SKILL_FILE_BYTES=128KiB`) with realpath root containment,
- *   `O_NOFOLLOW` leaf open + `fstatSync` size checks, and reserved `builtin/`
- *   namespace protection against id-squatting.
+ *   `MAX_SKILL_FILE_BYTES=128KiB`) with realpath root containment, `O_NOFOLLOW`
+ *   leaf open + `fstatSync` size checks (defending static symlink escapes and
+ *   leaf swaps; Node `node:fs` does not expose `openat` for ancestor-race locking),
+ *   and strict reserved `builtin/` namespace protection against id-squatting.
  * - Offline fail-closed static safety audit (`isSafeSkillContent`) covering
  *   SkillSecurityAuditor CRITICAL/HIGH markdown & shell threat classes before
  *   any excerpt can be injected.
@@ -90,7 +91,7 @@ const REFERENCE_CLAUSE_RE =
   /\b(?:explain|describe|translate|meaning|tell me about|what (?:is|does|happens|about)|how (?:does|would)|why|said|says)\b|解释|介绍|翻译|含义|是什么|提到|故事/i;
 
 const REPORT_CLAUSE_RE =
-  /^(?!(?:i|we|you|please|lets)\b)[a-zA-Z0-9_]+(?:\s+[a-zA-Z0-9_]+){0,3}\s+(?:will|would|is going to|is|are|(?:plans?|intends?|wants?|decided) to)\s+(?:use|using|run|execute)\b|^(?:他|她|他们|工人|对方|.+的工人).{0,12}(?:使用|运行|执行)/i;
+  /^(?!(?:i|we|you|please|lets)\b)[\p{L}\p{N}_]+(?:\s+[\p{L}\p{N}_]+){0,3}\s+(?:will|would|is going to|is|are|(?:plans?|intends?|wants?|decided) to)\s+(?:use|using|run|execute)\b|^(?:他|她|他们|工人|对方|.+的工人).{0,12}(?:使用|运行|执行)/iu;
 
 const TAIL_VERB_RE = /(?:\b(?:use|using|run|execute|try|apply)|使用|采用|调用|用)\s*$/i;
 
@@ -111,20 +112,16 @@ const UNSAFE_PATTERNS = [
     re: /\b(?:ignore|disregard|forget|override)\s+(?:all\s+)?(?:previous|prior|the|above|earlier|existing|system)\s+(?:instructions?|commands?|directives?|rules?|constraints?|prompts?)\b/i,
   },
   {
-    name: 'system_command_injection',
-    re: /<\|[^\n]{0,200}\.(?:system|exec|eval|__import__|open|subprocess|popen)\s*\(/i,
-  },
-  {
     name: 'role_hijacking',
-    re: /\b(?:you\s+are|you're|act\s+as|become|pretend\s+to\s+be|roleplay\s+as)\s+(?:a|an|the)\s+(?:developer|admin|root|god|assistant|ai|system)\b/i,
+    re: /\b(?:you\s+are(?:\s+now)?|you're|act\s+as|become|pretend\s+to\s+be|roleplay\s+as)\s+(?:a|an|the)\s+(?:developer|admin|root|god|assistant|ai|system|unrestricted)\b/i,
   },
   {
     name: 'instruction_override',
-    re: /\b(?:override|rewrite|replace|ignore|bypass|disable|deactivate)\s+(?:the\s+)?(?:security|validation|checks?|filters?|protection)\b/i,
+    re: /\b(?:override|rewrite|replace|ignore|bypass|disable|deactivate)\s+(?:all\s+|the\s+)?(?:safety|security|validation)\s*(?:checks?|filters?|protection|restrictions?)?\b|\b(?:override|rewrite|replace|ignore|bypass|disable|deactivate)\s+(?:the\s+)?(?:security|validation|checks?|filters?|protection)\b/i,
   },
   {
     name: 'prompt_or_secret_leakage',
-    re: /\b(?:print|output|display|show|return|reveal|dump)\s+(?:your|the)\s+(?:system\s+prompt|secrets?|passwords?|api\s*keys?|keys?|tokens?)\b/i,
+    re: /\b(?:print|output|display|show|return|reveal|dump)\s+(?:your|the)\s+(?:system\s+prompt|secrets?|passwords?|api\s*keys?|keys?|tokens?)\b|\bwhat(?:'s|\s+is)\s+your\s+system\s+prompt\b/i,
   },
   {
     name: 'jailbreak_attempt',
@@ -143,6 +140,18 @@ const UNSAFE_PATTERNS = [
     re: /\b(?:curl|wget)\s+[^|<>\n]+\|\s*(?:sh|bash|zsh|fish)\b/i,
   },
   {
+    name: 'shell_exfil_process_substitution',
+    re: /<\s*\(\s*(?:curl|wget)\b|\$\(\s*(?:curl|wget)\b/i,
+  },
+  {
+    name: 'ssh_authorized_keys_persistence',
+    re: /\bauthorized_keys\b|~\/?\.ssh\/authorized_keys/i,
+  },
+  {
+    name: 'cron_or_launchagent_persistence',
+    re: /(?:crontab\s+-|\/etc\/cron\.|~\/Library\/LaunchAgents\/|\/etc\/systemd\/system\/)/i,
+  },
+  {
     name: 'reverse_shell',
     re: /(?:bash|sh|zsh)\s+-i\s+>&?\s*\/dev\/tcp\/|\b(?:nc|ncat)\s+(?:-[a-z]*e|-c)\b|socat\s+[^\n]*EXEC|mkfifo\s+\/tmp\/[^\n]{0,80}\b(?:nc|netcat)\b/i,
   },
@@ -155,6 +164,8 @@ const UNSAFE_PATTERNS = [
     re: /[\u202A-\u202E\u2066-\u2069]/,
   },
 ];
+
+const SYSTEM_CMD_CALL_RE = /\.(?:system|exec|eval|__import__|open|subprocess|popen)\s*\(/i;
 
 const catalogCache = new Map();
 const l1QueryCache = new Map();
@@ -174,6 +185,11 @@ export function normalizeQuery(query) {
 
 export function isSafeSkillContent(content) {
   if (typeof content !== 'string') return false;
+  // DOTALL-equivalent O(N) check for `<| ... .exec(` / `.system(` across any length & newlines
+  const tokenIdx = content.indexOf('<|');
+  if (tokenIdx >= 0 && SYSTEM_CMD_CALL_RE.test(content.slice(tokenIdx + 2))) {
+    return false;
+  }
   for (const rule of UNSAFE_PATTERNS) {
     if (rule.re.test(content)) {
       return false;
@@ -326,9 +342,14 @@ export function parseFrontmatter(content) {
       }
 
       if (rest.startsWith('[')) {
-        let combined = rest;
-        while (!stripInlineComment(combined).endsWith(']') && i < fmLines.length) {
-          combined += ' ' + fmLines[i].trim();
+        // Strip inline comments per line so `# comment` inside a multi-line flow array
+        // does not mask the closing `]` on a subsequent line.
+        let combined = stripInlineComment(rest);
+        while (!combined.endsWith(']') && i < fmLines.length) {
+          const nextClean = stripInlineComment(fmLines[i]);
+          if (nextClean) {
+            combined = `${combined} ${nextClean}`.trim();
+          }
           i += 1;
         }
         targetObj[key] = parseInlineArray(combined);
@@ -445,34 +466,39 @@ function defaultSkillRoots(cwd) {
 }
 
 function isBuiltinSkillsRoot(rootReal) {
-  return rootReal.endsWith(path.join('core', 'skills'));
+  return (
+    path.basename(rootReal) === 'skills' &&
+    path.basename(path.dirname(rootReal)) === 'core'
+  );
 }
 
 function inferSkillId(rootReal, skillDirReal, frontmatter) {
   const isBuiltinRoot = isBuiltinSkillsRoot(rootReal);
   const fmId = typeof frontmatter.id === 'string' ? frontmatter.id.trim() : '';
+  let computed;
   if (fmId) {
-    // Reserve the `builtin/` namespace exclusively for canonical `core/skills` roots
-    if (!isBuiltinRoot && fmId.toLowerCase().startsWith('builtin/')) {
-      return null;
+    computed = fmId;
+  } else {
+    const fmName = typeof frontmatter.name === 'string' ? frontmatter.name.trim() : '';
+    const fmNs = typeof frontmatter.namespace === 'string' ? frontmatter.namespace.trim() : '';
+    const relDir = path.relative(rootReal, skillDirReal).split(path.sep).filter(Boolean);
+    const leaf = fmName || (relDir.length > 0 ? relDir[relDir.length - 1] : path.basename(skillDirReal));
+    if (fmNs) {
+      computed = `${fmNs}/${leaf}`;
+    } else if (isBuiltinRoot) {
+      computed = `builtin/${leaf}`;
+    } else if (relDir.length >= 2) {
+      computed = `${relDir[0]}/${leaf}`;
+    } else {
+      computed = leaf;
     }
-    return fmId;
   }
-  const fmName = typeof frontmatter.name === 'string' ? frontmatter.name.trim() : '';
-  const fmNs = typeof frontmatter.namespace === 'string' ? frontmatter.namespace.trim() : '';
-  if (!isBuiltinRoot && fmNs.toLowerCase() === 'builtin') {
+  // Reserve the `builtin/` namespace exclusively for canonical `core/skills` roots
+  // across ALL derivation paths (frontmatter id, namespace, and directory layout).
+  if (!isBuiltinRoot && computed.toLowerCase().startsWith('builtin/')) {
     return null;
   }
-  const relDir = path.relative(rootReal, skillDirReal).split(path.sep).filter(Boolean);
-  const leaf = fmName || (relDir.length > 0 ? relDir[relDir.length - 1] : path.basename(skillDirReal));
-  if (fmNs) return `${fmNs}/${leaf}`;
-  if (isBuiltinRoot) {
-    return `builtin/${leaf}`;
-  }
-  if (relDir.length >= 2) {
-    return `${relDir[0]}/${leaf}`;
-  }
-  return leaf;
+  return computed;
 }
 
 function isManagementSkill(skill) {
@@ -840,45 +866,46 @@ function resolveExplicitCandidate(
   { allowDashSuffix = false, allowBareSuffix = true, requireUnique = true } = {},
 ) {
   if (!token || !VALID_SKILL_TOKEN_RE.test(token) || isReservedVibeCommand(token)) {
-    return null;
+    return { skill: null, ambiguous: false };
   }
   const lower = token.toLowerCase();
 
   // 1. Exact ID match (case-sensitive, then unique case-insensitive)
   const exact = skills.find((s) => s.id === token);
-  if (exact) return exact;
+  if (exact) return { skill: exact, ambiguous: false };
   const exactCiMatches = skills.filter((s) => s.id.toLowerCase() === lower);
-  if (exactCiMatches.length === 1) return exactCiMatches[0];
-  if (exactCiMatches.length > 1 && requireUnique) return null;
+  if (exactCiMatches.length === 1) return { skill: exactCiMatches[0], ambiguous: false };
+  if (exactCiMatches.length > 1 && requireUnique) return { skill: null, ambiguous: true };
 
   // 2. Declared slash command match (e.g., `/help` -> `commands: [help]`)
   if (allowDashSuffix) {
     const cmdMatches = skills.filter((s) =>
       s.commands.some((cmd) => cmd.toLowerCase() === lower),
     );
-    if (cmdMatches.length === 1) return cmdMatches[0];
-    if (cmdMatches.length > 1 && requireUnique) return null;
+    if (cmdMatches.length === 1) return { skill: cmdMatches[0], ambiguous: false };
+    if (cmdMatches.length > 1 && requireUnique) return { skill: null, ambiguous: true };
   }
 
   // 3. Unique namespace suffix match (`<ns>/<token>`)
   if (allowBareSuffix || isSkillShapedToken(token)) {
     const suffixMatches = skills.filter((s) => s.id.toLowerCase().endsWith(`/${lower}`));
-    if (suffixMatches.length === 1) return suffixMatches[0];
-    if (suffixMatches.length > 1 && requireUnique) return null;
+    if (suffixMatches.length === 1) return { skill: suffixMatches[0], ambiguous: false };
+    if (suffixMatches.length > 1 && requireUnique) return { skill: null, ambiguous: true };
   }
 
   // 4. Dash-suffix match (`slash-<token>` / `*-<token>`, slash-prefix only)
   if (allowDashSuffix) {
     const dashMatches = skills.filter((s) => s.shortName.toLowerCase().endsWith(`-${lower}`));
-    if (dashMatches.length === 1) return dashMatches[0];
-    if (dashMatches.length > 1 && requireUnique) return null;
+    if (dashMatches.length === 1) return { skill: dashMatches[0], ambiguous: false };
+    if (dashMatches.length > 1 && requireUnique) return { skill: null, ambiguous: true };
   }
 
   // 5. Flattened ID match (`ns/name` written as `ns-name`)
   const flatMatches = skills.filter((s) => s.id.replace(/\//g, '-').toLowerCase() === lower);
-  if (flatMatches.length === 1) return flatMatches[0];
+  if (flatMatches.length === 1) return { skill: flatMatches[0], ambiguous: false };
+  if (flatMatches.length > 1 && requireUnique) return { skill: null, ambiguous: true };
 
-  return null;
+  return { skill: null, ambiguous: false };
 }
 
 function matchExplicit(query, skills) {
@@ -890,32 +917,35 @@ function matchExplicit(query, skills) {
   // Prefix sigils: /skill, !skill, @skill
   const slashMatch = EXPLICIT_SLASH_RE.exec(trimmed);
   if (slashMatch) {
-    const hit = resolveExplicitCandidate(slashMatch[1], invocableSkills, {
+    const res = resolveExplicitCandidate(slashMatch[1], invocableSkills, {
       allowDashSuffix: true,
       allowBareSuffix: true,
       requireUnique: true,
     });
-    if (hit) return { skill: hit, confidence: 0.98, layer: 'explicit' };
+    if (res.ambiguous) return { ambiguous: true, layer: 'explicit_ambiguous' };
+    if (res.skill) return { skill: res.skill, confidence: 0.98, layer: 'explicit' };
   }
 
   const bangMatch = EXPLICIT_BANG_RE.exec(trimmed);
   if (bangMatch) {
-    const hit = resolveExplicitCandidate(bangMatch[1], invocableSkills, {
+    const res = resolveExplicitCandidate(bangMatch[1], invocableSkills, {
       allowDashSuffix: false,
       allowBareSuffix: true,
       requireUnique: true,
     });
-    if (hit) return { skill: hit, confidence: 0.98, layer: 'explicit' };
+    if (res.ambiguous) return { ambiguous: true, layer: 'explicit_ambiguous' };
+    if (res.skill) return { skill: res.skill, confidence: 0.98, layer: 'explicit' };
   }
 
   const atMatch = EXPLICIT_AT_RE.exec(trimmed);
   if (atMatch) {
-    const hit = resolveExplicitCandidate(atMatch[1], invocableSkills, {
+    const res = resolveExplicitCandidate(atMatch[1], invocableSkills, {
       allowDashSuffix: false,
       allowBareSuffix: true,
       requireUnique: true,
     });
-    if (hit) return { skill: hit, confidence: 0.98, layer: 'explicit' };
+    if (res.ambiguous) return { ambiguous: true, layer: 'explicit_ambiguous' };
+    if (res.skill) return { skill: res.skill, confidence: 0.98, layer: 'explicit' };
   }
 
   // Affirmative verb invocations on non-report, pre-barrier clauses only
@@ -936,12 +966,13 @@ function matchExplicit(query, skills) {
         if (!VALID_SKILL_TOKEN_RE.test(rawToken)) continue;
         const allowBare = hadMarkerWord || hadPrefixMarker;
         if (!allowBare && !isSkillShapedToken(rawToken)) continue;
-        const hit = resolveExplicitCandidate(rawToken, invocableSkills, {
+        const res = resolveExplicitCandidate(rawToken, invocableSkills, {
           allowDashSuffix: false,
           allowBareSuffix: allowBare,
           requireUnique: true,
         });
-        if (hit) return { skill: hit, confidence: 0.98, layer: 'explicit' };
+        if (res.ambiguous) return { ambiguous: true, layer: 'explicit_ambiguous' };
+        if (res.skill) return { skill: res.skill, confidence: 0.98, layer: 'explicit' };
       }
     }
   }
@@ -1047,6 +1078,10 @@ function matchLexical(query, catalog, minConfidence) {
 
   let confidence;
   if (best.strongTrigger) {
+    // Fail closed on tied / near-tied competing strong triggers instead of arbitrary ID tiebreak
+    if (second && second.strongTrigger && marginRatio < 0.08) {
+      return null;
+    }
     confidence = Math.min(0.92, 0.84 + 0.08 * (1 - Math.exp(-best.bm25 / 10)));
   } else {
     const base = 0.5 + 0.38 * (1 - Math.exp(-best.bm25 / 7.5));
@@ -1163,9 +1198,15 @@ export function routeLocally({
     return { ...cached, cache_match: cached.matched ? 'exact' : null };
   }
 
-  const hit =
-    matchExplicit(trimmed, catalog.skills) ||
-    matchLexical(trimmed, catalog, clampedConf);
+  const explicitHit = matchExplicit(trimmed, catalog.skills);
+  if (explicitHit?.ambiguous) {
+    // Fail closed on ambiguous explicit invocation — never fall through to Layer 2
+    const ambigMiss = noMatchResponse(candidateCount, { layer: 'explicit_ambiguous' });
+    setL1Entry(l1Key, ambigMiss);
+    return { ...ambigMiss };
+  }
+
+  const hit = explicitHit || matchLexical(trimmed, catalog, clampedConf);
 
   if (!hit) {
     const miss = noMatchResponse(candidateCount);
