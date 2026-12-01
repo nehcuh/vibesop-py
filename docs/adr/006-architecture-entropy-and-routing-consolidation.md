@@ -61,16 +61,19 @@
 | `vibesop.core.matching.tokenizers.CachedTokenizer` | 保留导出 + `DeprecationWarning` | 9.0 |
 | `vibesop.core.exceptions.PermissionError` | 保留作为 `VibePermissionError` 别名 | 9.0 |
 | `integrations.skill_recommender.SkillRecommender` / `core.skills.recommender.SkillRecommender` | 保留原名，新增 `QuerySkillRecommender` / `ProjectSkillRecommender` | 9.0（如决定去重命名） |
+| `vibesop.core.prompt_chain.PromptChainGenerator` | 保留 `__getattr__` 弃用别名指向 `FeaturePhaseChainGenerator` + `DeprecationWarning` | 9.0 |
+| `DegradationHandler.always_ask_on_fallback` | 保留只读弃用属性返回 `True` | 9.0 |
+| ADR-007 Tier 3 重编排模块（`ARCHIVED_ORCHESTRATION_MODULES`） | 保留运行并触发 `DeprecationWarning` + 禁止核心面新增调用方 | 9.0 |
 
-## Pending Human Decisions（待确认 · 本次未动）
+## Pending Human Decisions（待确认 · 已全部人工拍板并执行完毕）
 
-以下变更涉及删功能、迁移用户数据、大幅改对外行为或技术选型，按授权规则记为**待确认**，等待人工拍板：
+以下 5 项已于 2026-12-01 获人工确认并在 `refactor/arch-entropy-governance` 分支执行闭环：
 
-1. **产品定位收敛与重编排模块归档**：是否正式将 `core/orchestration/workflow_engine.py`、`agent_squad_composer.py`、`tournament.py`、`core/prompt_chain/` 标记为实验/归档，把 VibeSOP 对外收敛为「面向子智能体的任务-技能适配层 + 确定性验证/本地写回账本」？
-2. **三套本地向量存储合并与后端选型**：是否将 `.vibe/skill_embeddings.json`（SentenceTransformer）、`.vibe/skill-index.json`（SkillIndexer）与 `.vibe/cache/embeddings.npz`（FastEmbed）迁移合并为单一向量存储，并统一选定 `fastembed` 或 `sentence-transformers`？
-3. **两套 `PromptChainGenerator` 合并/重命名**：`core/orchestration/prompt_chain_generator.py` 与 `core/prompt_chain/generator.py` 同名异义，涉及公开 CLI/API 契约，需确认保留哪一个名称。
-4. **死配置项删除**：`RoutingConfig.default_strategy` 与 `RoutingConfig.degradation_fallback_always_ask` 长期无消费方，是否直接废弃移除还是补齐语义接线？
-5. **Embedding 驱动的 L2 向量语义缓存**：本次 T1 采用零新依赖的归一化精确 + CJK 词法 Jaccard 近似缓存；是否进一步将可选 `[semantic]` 向量索引接入 `TriageCache` 做跨语言语义缓存？
+1. **产品定位收敛与重编排模块归档** — ✅ **已执行（`6669697a` · [ADR-007](007-heavy-orchestration-archival-and-boundary.md)）**：经双独立对抗 Agent 辩论收敛为三层边界（Tier 1 保留核心适配 + `.vibe/` 状态账本 + 确定性验证；Tier 2 保留 opt-in 编排接缝；Tier 3 11 个重编排模块正式标记弃用归档并由 `TestArchivedOrchestrationBoundaryInvariants` 封堵新增调用方）。
+2. **三套本地向量存储合并与后端选型** — ✅ **已执行（`0e7dffb0`）**：新增标准二进制向量存储 `core/vector_store.py:LocalVectorStore` 并统一 `fastembed` / `sentence-transformers` 后端至 `core/embedding_loader.py`（`encode_texts`、`get_cached_fastembed_model`、`get_cached_sentence_transformer`），迁移 `EmbeddingCache` 并为 `EmbeddingRecall` 补齐 `fastembed` 回退，由 `TestUnifiedEmbeddingBackendAndVectorStoreInvariants` 禁止跨模块直导后端或直调 `np.savez`（保留 8.x JSON 兼容）。
+3. **两套 `PromptChainGenerator` 合并/重命名** — ✅ **已执行（`77b6a2fa`）**：保留已接 CLI 的 `core/orchestration/prompt_chain_generator.py:PromptChainGenerator` 为唯一 `PromptChainGenerator`；`core/prompt_chain/generator.py` 重命名为 `FeaturePhaseChainGenerator`（留 `__getattr__` 弃用别名至 9.0），由全仓 AST 守卫锁定唯一类名。
+4. **死配置项删除** — ✅ **已执行（`db56539b`）**：正式移除 `RoutingConfig.default_strategy` 与 `RoutingConfig.degradation_fallback_always_ask` 及 CLI 死写入，`TolerantConfig` 自动兼容旧配置文件，`TestDeadConfigAndPromptChainDisambiguationInvariants` 守卫防回归。
+5. **Embedding 驱动的 L2 向量语义缓存** — ✅ **已执行（`eab25476`）**：为 `TriageCache` 增加可选 fail-open L2b 向量语义层（`.vibe/triage_embeddings.npz`，复用 `encode_texts` + `LocalVectorStore` + `cosine_similarity_vectors`，默认阈值 `0.88`，严格受否定极性、`candidates_hash`、TTL 与 `allow_similar` 门控，无 `[semantic]` 时零开销）。
 
 ## Consequences
 
