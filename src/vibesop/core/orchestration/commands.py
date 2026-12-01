@@ -162,6 +162,12 @@ class PlanCommandHandler:
             plan_provider: Callable returning the live ExecutionPlan for a
                 plan_id, or None when the plan is unknown.
         """
+        from vibesop.core.orchestration._deprecation import warn_archived_orchestration
+
+        warn_archived_orchestration(
+            "PlanCommandHandler",
+            "Use PlanTracker and CLI `vibe plan` for deterministic plan inspection.",
+        )
         self._events = event_log
         self._plan_provider = plan_provider
         self._plans: dict[str, _PlanCommandState] = {}

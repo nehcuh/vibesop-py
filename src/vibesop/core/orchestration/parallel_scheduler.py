@@ -41,6 +41,12 @@ class ParallelScheduler:
         Args:
             max_parallel: Maximum number of steps to run concurrently
         """
+        from vibesop.core.orchestration._deprecation import warn_archived_orchestration
+
+        warn_archived_orchestration(
+            "ParallelScheduler",
+            "Delegate concurrent step execution to the host agent.",
+        )
         self._max_parallel = max_parallel
 
     async def execute_plan(

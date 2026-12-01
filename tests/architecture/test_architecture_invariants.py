@@ -1066,3 +1066,65 @@ class TestExceptionsAndPublicExportsInvariants:
         # 1-version deprecated alias emits DeprecationWarning and resolves cleanly
         with pytest.warns(DeprecationWarning, match="FeaturePhaseChainGenerator"):
             assert prompt_chain.PromptChainGenerator is FeaturePhaseChainGenerator
+
+
+class TestArchivedOrchestrationBoundaryInvariants:
+    """ADR-007: archived heavy-orchestration modules must emit DeprecationWarning
+    and must not gain any new callers in hooks/, adapters/, core/routing/, or cli/."""
+
+    _FROZEN_LEGACY_CALLERS = frozenset(
+        {
+            # Frozen legacy display/CLI wiring (scheduled for removal/relocation in 9.0)
+            "cli/commands/prompt_chain_cmd.py",
+            "cli/orchestration_report.py",
+            "cli/main.py",
+        }
+    )
+
+    def test_no_new_archived_orchestration_imports_in_core_surfaces(self) -> None:
+        from vibesop.core.orchestration._deprecation import ARCHIVED_ORCHESTRATION_MODULES
+
+        offenders: list[str] = []
+        for sub in ("hooks", "adapters", "core/routing", "cli"):
+            root = SRC_ROOT / sub
+            if not root.exists():
+                continue
+            for py_file in sorted(root.rglob("*.py")):
+                rel = str(py_file.relative_to(SRC_ROOT))
+                if rel in self._FROZEN_LEGACY_CALLERS:
+                    continue
+                for mod, _name in _imported_from(py_file):
+                    if mod in ARCHIVED_ORCHESTRATION_MODULES:
+                        offenders.append(f"{rel} -> {mod}")
+        assert not offenders, (
+            f"New callers of ADR-007 archived orchestration modules are forbidden: {offenders}"
+        )
+
+    def test_archived_orchestration_classes_emit_deprecation_warning(self, tmp_path: Path) -> None:
+        from unittest.mock import MagicMock
+
+        import pytest
+
+        from vibesop.core.orchestration.agent_capability import RoleToPlatformMapper
+        from vibesop.core.orchestration.agent_squad_composer import AgentSquadComposer
+        from vibesop.core.orchestration.parallel_scheduler import ParallelScheduler
+        from vibesop.core.orchestration.reorchestrator import Reorchestrator
+        from vibesop.core.orchestration.tournament import TournamentRunner
+        from vibesop.core.orchestration.verifier import VerifierAgent
+        from vibesop.core.orchestration.workflow_engine import WorkflowEngine
+        from vibesop.core.prompt_chain import ContainerValidator, FeaturePhaseChainGenerator
+
+        factories = [
+            WorkflowEngine,
+            lambda: TournamentRunner(MagicMock()),
+            lambda: Reorchestrator(MagicMock()),
+            AgentSquadComposer,
+            RoleToPlatformMapper,
+            ParallelScheduler,
+            lambda: VerifierAgent(MagicMock()),
+            lambda: FeaturePhaseChainGenerator(project_root=tmp_path),
+            lambda: ContainerValidator(project_root=tmp_path),
+        ]
+        for factory in factories:
+            with pytest.warns(DeprecationWarning, match="ADR-007"):
+                factory()

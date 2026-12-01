@@ -83,6 +83,12 @@ class FeaturePhaseChainGenerator:
     )
 
     def __init__(self, project_root: str | Path = ".") -> None:
+        from vibesop.core.orchestration._deprecation import warn_archived_orchestration
+
+        warn_archived_orchestration(
+            "FeaturePhaseChainGenerator",
+            "For ExecutionPlan-based prompt chains, use vibesop.core.orchestration.prompt_chain_generator.PromptChainGenerator.",
+        )
         self.project_root = Path(project_root).resolve()
 
     # ── Phase 0: 扇出诊断 ─────────────────────────────────────────────────

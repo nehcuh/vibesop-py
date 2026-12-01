@@ -121,6 +121,12 @@ class VerifierAgent:
             llm_client: LLM client for semantic verification
             strictness: How strict the verifier should be
         """
+        from vibesop.core.orchestration._deprecation import warn_archived_orchestration
+
+        warn_archived_orchestration(
+            "VerifierAgent",
+            "Use deterministic verification via builtin/verify-result and is_acceptance_failure/is_verified_success.",
+        )
         self._llm = llm_client
         self._strictness = strictness
 

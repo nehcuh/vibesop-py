@@ -79,6 +79,12 @@ class TournamentRunner:
             llm_client: LLM client for judge comparisons
             config: Tournament configuration
         """
+        from vibesop.core.orchestration._deprecation import warn_archived_orchestration
+
+        warn_archived_orchestration(
+            "TournamentRunner",
+            "Delegate parallel exploration and test-backed selection to the host agent.",
+        )
         self._llm = llm_client
         self._config = config or TournamentConfig()
 

@@ -82,6 +82,12 @@ class RoleToPlatformMapper:
 
     def __init__(self, mapping: dict[str, list[str]] | None = None) -> None:
         """Initialize with an optional custom role → platforms mapping."""
+        from vibesop.core.orchestration._deprecation import warn_archived_orchestration
+
+        warn_archived_orchestration(
+            "RoleToPlatformMapper",
+            "Host agents manage their own sub-agent dispatch; use LightweightRouter for skill matching.",
+        )
         self._mapping = mapping or self.DEFAULT_MAPPING
 
     def best_platform_for_role(

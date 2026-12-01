@@ -183,6 +183,12 @@ class WorkflowEngine:
             event_log: Optional plan event log (side-panel task list contract).
                 When None, all event emission is a zero-overhead no-op.
         """
+        from vibesop.core.orchestration._deprecation import warn_archived_orchestration
+
+        warn_archived_orchestration(
+            "WorkflowEngine",
+            "Delegate runtime multi-agent loops to the host agent; use LightweightRouter for skill adaptation.",
+        )
         self._config = config or WorkflowEngineConfig()
         self._llm = llm_client
         self._prompt_chain_output_dir = prompt_chain_output_dir

@@ -90,6 +90,12 @@ class ContainerValidator:
         container_tool: str | None = None,
         deepseek_api_key: str | None = None,
     ) -> None:
+        from vibesop.core.orchestration._deprecation import warn_archived_orchestration
+
+        warn_archived_orchestration(
+            "ContainerValidator",
+            "Container E2E self-test tooling is scheduled for relocation to scripts/ in 9.0.",
+        )
         self.project_root = Path(project_root).resolve()
         self.container_tool = container_tool or self._detect_runtime()
         self.deepseek_api_key = deepseek_api_key or os.environ.get("DEEPSEEK_API_KEY")

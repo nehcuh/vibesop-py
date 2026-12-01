@@ -79,6 +79,12 @@ class Reorchestrator:
         Args:
             llm_client: LLM client for semantic analysis
         """
+        from vibesop.core.orchestration._deprecation import warn_archived_orchestration
+
+        warn_archived_orchestration(
+            "Reorchestrator",
+            "Delegate runtime replanning to the host agent's native tool loop.",
+        )
         self._llm = llm_client
 
     def analyze(

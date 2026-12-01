@@ -91,6 +91,12 @@ class AgentSquadComposer:
             available_platforms: Optional pool of platforms the composer may
                 choose from.  If None, the mapper's full preference list is used.
         """
+        from vibesop.core.orchestration._deprecation import warn_archived_orchestration
+
+        warn_archived_orchestration(
+            "AgentSquadComposer",
+            "Use LightweightRouter + infer_skills_for_role() for sub-agent skill adaptation.",
+        )
         self._mapper = platform_mapper or RoleToPlatformMapper()
         self._available_platforms = available_platforms
 
