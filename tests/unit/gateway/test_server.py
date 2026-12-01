@@ -376,6 +376,8 @@ class TestCompanionGatewayEndpoints:
         captured_call: dict[str, object] = {}
 
         class _FakeInstaller:
+            central_storage = tmp_path / "global_skills"
+
             def __init__(self, **kwargs: object) -> None:
                 captured_init.update(kwargs)
 
@@ -383,6 +385,11 @@ class TestCompanionGatewayEndpoints:
                 captured_call["pack_name"] = pack_name
                 captured_call.update(kwargs)
                 return True, "Installed 14 skills safely"
+
+            @classmethod
+            def compute_pack_hash(cls, pack_name: str, central_storage: object = None) -> str:
+                assert central_storage is not None
+                return f"sha256-mock-{pack_name}"
 
         with patch("vibesop.gateway.server.PackInstaller", _FakeInstaller):
             r_ok = client.post(
@@ -396,12 +403,55 @@ class TestCompanionGatewayEndpoints:
         assert ok_body["pack_name"] == "mattpocock"
         assert ok_body["trusted"] is True
         assert ok_body["audit_enforced"] is True
+        assert ok_body["pack_hash"] == "sha256-mock-mattpocock"
         assert captured_init["strict_mode"] is True
         assert captured_init["sandbox_builds"] is True
         assert captured_init["allow_unsafe_build"] is False
         assert captured_call["scope"] == "project"
         # Pooled router cache for project_root was invalidated after install
         assert (tmp_path.resolve(), False) not in app.state.gateway._routers
+
+        # Global install invalidates ALL pooled routers across multiple projects (P1 regression)
+        proj_a = tmp_path / "proj_a"
+        proj_b = tmp_path / "proj_b"
+        proj_a.mkdir()
+        proj_b.mkdir()
+        app_multi = create_app(
+            default_project_root=proj_a,
+            allow_ai_triage=False,
+            magpie_auto=False,
+            allow_install=True,
+        )
+        multi_client = TestClient(app_multi)
+        assert (
+            multi_client.get("/v1/skills/recommended", params={"cwd": str(proj_a)}).status_code
+            == 200
+        )
+        assert (
+            multi_client.get("/v1/skills/recommended", params={"cwd": str(proj_b)}).status_code
+            == 200
+        )
+        assert len(app_multi.state.gateway._routers) == 2
+        with patch("vibesop.gateway.server.PackInstaller", _FakeInstaller):
+            r_glob = multi_client.post(
+                "/v1/skills/install",
+                json={"source": "mattpocock", "scope": "global", "cwd": str(proj_a)},
+            )
+        assert r_glob.status_code == 200
+        assert len(app_multi.state.gateway._routers) == 0
+
+        # Unexpected installer exception returns HTTP 500 with sanitized message (no secret leak)
+        class _ExplodingInstaller(_FakeInstaller):
+            def install_pack(self, pack_name: str, **kwargs: object) -> tuple[bool, str]:
+                raise RuntimeError("/secret/internal/path exploded")
+
+        with patch("vibesop.gateway.server.PackInstaller", _ExplodingInstaller):
+            r_err = multi_client.post(
+                "/v1/skills/install",
+                json={"source": "mattpocock", "scope": "project", "cwd": str(proj_a)},
+            )
+        assert r_err.status_code == 500
+        assert "/secret/internal/path" not in r_err.text
 
         # Server with allow_untrusted_install=True allows valid https://github.com/<owner>/<repo>
         app_untrusted = create_app(

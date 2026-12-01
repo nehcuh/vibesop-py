@@ -589,8 +589,8 @@ test('custom skillDirs option routes external local skills in offline fallback a
         daemonUrl: 'http://127.0.0.1:1',
         gatewayTimeoutMs: 250,
         localFallback: true,
-        // NUL-byte entry must be ignored safely
-        skillDirs: [extDir, '/bad\0path'],
+        // Relative dir resolves against project cwd (not Magpie process CWD); NUL entry ignored
+        skillDirs: ['external-pack', '/bad\0path'],
       },
     };
     const mutated = await onRequest(
@@ -689,6 +689,30 @@ test('MCP recommended_skills (live + offline fallback) and install_skill tools w
       assert.equal(offlineRec.offline_fallback, true);
       assert.ok(offlineRec.featured.length >= 4);
       assert.ok(offlineRec.featured.some((s) => s.skill_id === 'mattpocock/tdd'));
+      assert.equal(offlineRec.featured[0].installed, null, 'offline installed status must be null (unknown)');
+
+      // HTTP 500 from daemon must NOT be masked as offline fallback
+      const failingDaemon = await startMockDaemon(async () => ({
+        status: 500,
+        json: { detail: 'internal error' },
+      }));
+      process.env.VIBE_SERVE_URL = failingDaemon.url;
+      try {
+        await assert.rejects(
+          () => plugin.tool.recommended_skills.execute({}, { origin: 'local' }),
+          /HTTP 500/,
+        );
+      } finally {
+        await failingDaemon.close();
+      }
+
+      // Caller abort must propagate rather than returning offline catalog
+      const controller = new AbortController();
+      controller.abort();
+      process.env.VIBE_SERVE_URL = 'http://127.0.0.1:1';
+      await assert.rejects(
+        () => plugin.tool.recommended_skills.execute({}, { origin: 'local', abort: controller.signal }),
+      );
     } finally {
       if (prevUrl === undefined) delete process.env.VIBE_SERVE_URL;
       else process.env.VIBE_SERVE_URL = prevUrl;

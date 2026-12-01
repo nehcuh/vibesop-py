@@ -263,8 +263,18 @@ export function createVibeSOPTools() {
         try {
           return await getDaemon(reqPath, ctx);
         } catch (err) {
-          // Only fail over to offline catalog on unreachable daemon; surface auth/policy HTTP errors
-          if (err instanceof Error && /returned HTTP (401|403|400)/.test(err.message)) {
+          // Propagate caller aborts, HTTP responses (4xx/5xx), and malformed JSON;
+          // only fail over to the offline catalog when the local daemon is unreachable.
+          if (ctx?.abort?.aborted || err?.name === 'AbortError') {
+            throw err;
+          }
+          if (err instanceof SyntaxError) {
+            throw err;
+          }
+          if (err instanceof Error && /returned HTTP \d{3}/.test(err.message)) {
+            throw err;
+          }
+          if (err instanceof Error && /Refusing (?:non-loopback|VibeSOP)/.test(err.message)) {
             throw err;
           }
           const filtered = filterFeaturedSkills({
@@ -273,7 +283,7 @@ export function createVibeSOPTools() {
             query: args.query,
           });
           return {
-            featured: filtered.map((s) => ({ ...s, installed: false })),
+            featured: filtered.map((s) => ({ ...s, installed: null })),
             trusted_packs: { ...TRUSTED_PACKS },
             builtin_skills: [],
             stacks_available: getAvailableStacks(FEATURED_SKILLS),

@@ -290,14 +290,21 @@ async function refresh() {
     setText('m-adoption', pct(t.adoption_rate));
     setText('m-blocked', String(t.blocked_unsafe_skills || 0));
 
-    // Fetch live recommended skills + installed status + policy
+    // Fetch live recommended skills + installed status + policy (fail closed on error)
     try {
       const recRes = await fetch(`${baseUrl}/v1/skills/recommended`, {
         headers: buildHeaders(),
         redirect: 'error',
         signal: AbortSignal.timeout(3000),
       });
-      if (recRes.ok) {
+      if (!recRes.ok) {
+        currentPolicy = {
+          allow_install: false,
+          allow_untrusted_install: false,
+          global_scope_allowed: false,
+        };
+        setInstallStatus(`推荐目录与安装策略加载失败 (HTTP ${recRes.status})，已禁用安装操作`, 'err');
+      } else {
         const rec = await recRes.json();
         if (Array.isArray(rec.featured)) {
           currentSkills = rec.featured;
@@ -311,7 +318,12 @@ async function refresh() {
         builtinCount = Number(rec.total_builtin || 0);
       }
     } catch {
-      // Keep built-in offline catalog on transient error
+      currentPolicy = {
+        allow_install: false,
+        allow_untrusted_install: false,
+        global_scope_allowed: false,
+      };
+      setInstallStatus('无法读取伴生服务安装策略，已暂禁安装按钮', 'err');
     }
     renderRecommendedSkills();
   } catch {

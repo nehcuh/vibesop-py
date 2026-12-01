@@ -554,6 +554,10 @@ class GatewayState:
             self._routers.pop((project_root, False), None)
             self._routers.pop((project_root, True), None)
 
+    def _invalidate_all_routers(self) -> None:
+        with self._lock:
+            self._routers.clear()
+
     def recommended_skills(
         self,
         *,
@@ -682,11 +686,25 @@ class GatewayState:
                 )
             except Exception as exc:
                 logger.warning("Gateway skill install failed for %s: %s", pack_name, exc)
-                installed = False
-                message = f"Install failed: {exc}"
+                raise HTTPException(
+                    status_code=500,
+                    detail="Skill pack installation failed unexpectedly.",
+                ) from exc
 
+            pack_hash = ""
             if installed:
-                self._invalidate_project_routers(project_root)
+                if req.scope == "global":
+                    self._invalidate_all_routers()
+                    storage_root = installer.central_storage
+                else:
+                    self._invalidate_project_routers(project_root)
+                    storage_root = project_root / ".vibe" / "skills"
+                try:
+                    pack_hash = PackInstaller.compute_pack_hash(
+                        pack_name, central_storage=storage_root
+                    )
+                except Exception:
+                    pack_hash = ""
 
         return {
             "installed": bool(installed),
@@ -696,6 +714,7 @@ class GatewayState:
             "scope": req.scope,
             "message": str(message),
             "audit_enforced": True,
+            "pack_hash": pack_hash,
         }
 
     def stats(self) -> dict[str, Any]:

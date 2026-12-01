@@ -594,8 +594,9 @@ function expandHomePath(rawPath) {
   return s;
 }
 
-function normalizeExtraSkillDirs(extraSkillDirs) {
+function normalizeExtraSkillDirs(extraSkillDirs, cwd = '') {
   if (!Array.isArray(extraSkillDirs)) return [];
+  const baseCwd = typeof cwd === 'string' && cwd.trim() ? path.resolve(cwd.trim()) : '';
   const out = [];
   const seen = new Set();
   for (const raw of extraSkillDirs) {
@@ -603,7 +604,15 @@ function normalizeExtraSkillDirs(extraSkillDirs) {
     if (typeof raw !== 'string') continue;
     const expanded = expandHomePath(raw);
     if (!expanded || expanded.includes('\0')) continue;
-    const resolved = path.resolve(expanded);
+    let resolved;
+    if (path.isAbsolute(expanded)) {
+      resolved = path.resolve(expanded);
+    } else if (baseCwd) {
+      // Resolve relative skillDirs against the project cwd, not Magpie's process CWD
+      resolved = path.resolve(baseCwd, expanded);
+    } else {
+      continue;
+    }
     if (seen.has(resolved)) continue;
     seen.add(resolved);
     out.push(resolved);
@@ -619,7 +628,7 @@ export function discoverSkills({ cwd = '', skillDirs = null, extraSkillDirs = []
   const roots =
     Array.isArray(skillDirs) && skillDirs.length > 0
       ? skillDirs.map((d) => path.resolve(expandHomePath(String(d))))
-      : [...defaultSkillRoots(cwd), ...normalizeExtraSkillDirs(extraSkillDirs)];
+      : [...defaultSkillRoots(cwd), ...normalizeExtraSkillDirs(extraSkillDirs, cwd)];
 
   const skills = [];
   const seenIds = new Set();
@@ -811,7 +820,7 @@ function buildCatalogIndex(skills) {
 }
 
 function getCatalog({ cwd = '', skillDirs = null, extraSkillDirs = [] } = {}) {
-  const normalizedExtra = normalizeExtraSkillDirs(extraSkillDirs);
+  const normalizedExtra = normalizeExtraSkillDirs(extraSkillDirs, cwd);
   const key = JSON.stringify({
     cwd: typeof cwd === 'string' ? cwd.trim() : '',
     skillDirs: Array.isArray(skillDirs)
