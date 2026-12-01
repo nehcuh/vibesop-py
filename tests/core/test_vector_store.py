@@ -63,17 +63,42 @@ class TestLocalVectorStore:
         stale.write_bytes(b"partial")
 
         store = LocalVectorStore(path, model_id="m1")
+        # P1-1: load() must NOT delete active .tmp files outside the cross-process lock
         assert store.load() == {}
-        assert not stale.exists()
+        assert stale.exists()
 
+        # Stale .tmp cleanup runs safely inside merge_and_save() under the lock
         store.merge_and_save({"k1": np.array([3.0, 4.0], dtype=np.float32)})
+        assert not stale.exists()
         reloaded = store.load()
         assert "k1" in reloaded
+
+    def test_mismatched_dimensions_and_0d_corrupt_arrays_fail_open(self, tmp_path: Path) -> None:
+        path = tmp_path / "vec.npz"
+        store = LocalVectorStore(path, model_id="m1")
+        # Mixing 2D and 3D vectors must not raise ValueError in np.stack
+        store.merge_and_save(
+            {
+                "ok": np.array([1.0, 0.0], dtype=np.float32),
+                "bad_dim": np.array([1.0, 0.0, 0.0], dtype=np.float32),
+            }
+        )
+        loaded = store.load()
+        assert set(loaded) == {"ok"}
+
+        # Corrupt 0-d vectors array must fail open cleanly (no IndexError)
+        np.savez(
+            path,
+            metadata=np.array('{"model_id": "m1", "version": 1, "count": 1}'),
+            keys=np.array(["ok"]),
+            vectors=np.array(1.0, dtype=np.float32),
+        )
+        assert store.load() == {}
 
     def test_lock_error_fails_open(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         store = LocalVectorStore(tmp_path / "vec.npz", model_id="m1")
 
-        def _boom(_path: Path) -> None:
+        def _boom(_path: Path, **_kw: object) -> None:
             raise OSError("readonly")
 
         monkeypatch.setattr("vibesop.utils.file_lock.cross_process_lock", _boom)
@@ -98,8 +123,41 @@ class TestUnifiedEmbeddingBackend:
         m2 = get_cached_fastembed_model(FASTEMBED_MODEL_ALIASES[DEFAULT_EMBEDDING_MODEL])
         assert m1 is m2 is fake_instance
         fake_cls.assert_called_once_with(
-            model_name=FASTEMBED_MODEL_ALIASES[DEFAULT_EMBEDDING_MODEL]
+            model_name=FASTEMBED_MODEL_ALIASES[DEFAULT_EMBEDDING_MODEL],
+            local_files_only=True,
         )
+
+    def test_sentence_transformer_shares_singleton_across_namespaced_alias(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from vibesop.core.embedding_loader import get_cached_sentence_transformer
+
+        clear_embedding_model_cache()
+        fake_st = MagicMock()
+        st_cls = MagicMock(return_value=fake_st)
+        monkeypatch.setitem(
+            sys.modules,
+            "sentence_transformers",
+            SimpleNamespace(SentenceTransformer=st_cls),
+        )
+        m1 = get_cached_sentence_transformer(DEFAULT_EMBEDDING_MODEL)
+        m2 = get_cached_sentence_transformer(FASTEMBED_MODEL_ALIASES[DEFAULT_EMBEDDING_MODEL])
+        assert m1 is m2 is fake_st
+        st_cls.assert_called_once_with(DEFAULT_EMBEDDING_MODEL, local_files_only=True)
+
+    def test_encode_texts_never_swallows_memory_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import pytest
+
+        clear_embedding_model_cache()
+        monkeypatch.setitem(
+            sys.modules,
+            "fastembed",
+            SimpleNamespace(TextEmbedding=MagicMock(side_effect=MemoryError("oom"))),
+        )
+        with pytest.raises(MemoryError, match="oom"):
+            encode_texts(["hello"])
 
     def test_encode_texts_prefers_fastembed_then_falls_back_to_sentence_transformers(
         self, monkeypatch: pytest.MonkeyPatch

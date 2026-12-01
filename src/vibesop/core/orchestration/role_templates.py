@@ -6,6 +6,8 @@ role's allowed skill list before being injected into the agent's system prompt.
 
 from __future__ import annotations
 
+from vibesop.core.orchestration._deprecation import warn_archived_orchestration
+
 ARCHITECT_PROMPT = """你是一个资深的软件架构师（Architect）。
 你的职责是：
 1. 分析需求并设计系统架构
@@ -137,6 +139,10 @@ ROLE_PROMPTS: dict[str, str] = {
 
 def render_role_prompt(role_id: str, skill_ids: list[str]) -> str:
     """Return the system prompt for a role with its skill list substituted."""
+    warn_archived_orchestration(
+        "render_role_prompt",
+        "skill SKILL.md instructions with infer_skills_for_role()",
+    )
     template = ROLE_PROMPTS.get(role_id, ORCHESTRATOR_PROMPT)
     skill_list = ", ".join(skill_ids) if skill_ids else "（无特定技能限制）"
     return template.format(skill_list=skill_list)

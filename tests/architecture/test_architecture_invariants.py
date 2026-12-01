@@ -969,6 +969,7 @@ class TestExceptionsAndPublicExportsInvariants:
         modules = (
             "vibesop.core.exceptions",
             "vibesop.core.embedding_loader",
+            "vibesop.core.vector_store",
             "vibesop.core.matching.idf",
             "vibesop.core.matching.similarity",
             "vibesop.core.matching.strategies",
@@ -1064,20 +1065,49 @@ class TestExceptionsAndPublicExportsInvariants:
         assert not offenders, f"Duplicate class PromptChainGenerator found: {offenders}"
         assert PromptChainGenerator is not FeaturePhaseChainGenerator
         # 1-version deprecated alias emits DeprecationWarning and resolves cleanly
+        from vibesop.core.prompt_chain import generator as prompt_chain_gen
+
         with pytest.warns(DeprecationWarning, match="FeaturePhaseChainGenerator"):
             assert prompt_chain.PromptChainGenerator is FeaturePhaseChainGenerator
+        with pytest.warns(DeprecationWarning, match="FeaturePhaseChainGenerator"):
+            assert prompt_chain_gen.PromptChainGenerator is FeaturePhaseChainGenerator
 
 
 class TestArchivedOrchestrationBoundaryInvariants:
     """ADR-007: archived heavy-orchestration modules must emit DeprecationWarning
     and must not gain any new callers in hooks/, adapters/, core/routing/, or cli/."""
 
-    _FROZEN_LEGACY_CALLERS = frozenset(
+    # Scoped (relative_posix_path, archived_module) pairs for frozen legacy CLI wiring
+    # (scheduled for removal/relocation in 9.0).
+    _FROZEN_LEGACY_IMPORT_PAIRS = frozenset(
         {
-            # Frozen legacy display/CLI wiring (scheduled for removal/relocation in 9.0)
-            "cli/commands/prompt_chain_cmd.py",
-            "cli/orchestration_report.py",
-            "cli/main.py",
+            ("cli/commands/prompt_chain_cmd.py", "vibesop.core.prompt_chain"),
+            ("cli/orchestration_report.py", "vibesop.core.orchestration.agent_capability"),
+            ("cli/main.py", "vibesop.core.orchestration.role_templates"),
+            ("cli/main.py", "vibesop.core.orchestration.agent_squad_composer"),
+        }
+    )
+
+    # Re-exported archived symbols on vibesop.core.orchestration package root
+    _ARCHIVED_ORCHESTRATION_ROOT_SYMBOLS = frozenset(
+        {
+            "WorkflowEngine",
+            "TournamentRunner",
+            "Reorchestrator",
+            "ParallelScheduler",
+            "PlanCommandHandler",
+            "VerifierAgent",
+            "CollaborationProtocol",
+            "SequentialProtocol",
+            "ParallelProtocol",
+            "ReviewGateProtocol",
+            "DebateProtocol",
+            "create_protocol",
+            "AgentSquadComposer",
+            "RoleToPlatformMapper",
+            "render_role_prompt",
+            "execute_plan_sync",
+            "verify_step_with_retry",
         }
     )
 
@@ -1090,12 +1120,24 @@ class TestArchivedOrchestrationBoundaryInvariants:
             if not root.exists():
                 continue
             for py_file in sorted(root.rglob("*.py")):
-                rel = str(py_file.relative_to(SRC_ROOT))
-                if rel in self._FROZEN_LEGACY_CALLERS:
-                    continue
-                for mod, _name in _imported_from(py_file):
+                rel = py_file.relative_to(SRC_ROOT).as_posix()
+                for mod, name in _imported_from(py_file):
+                    qualified = f"{mod}.{name}" if name else mod
+                    matched_mod: str | None = None
                     if mod in ARCHIVED_ORCHESTRATION_MODULES:
-                        offenders.append(f"{rel} -> {mod}")
+                        matched_mod = mod
+                    elif qualified in ARCHIVED_ORCHESTRATION_MODULES:
+                        matched_mod = qualified
+                    elif (
+                        mod == "vibesop.core.orchestration"
+                        and name in self._ARCHIVED_ORCHESTRATION_ROOT_SYMBOLS
+                    ):
+                        matched_mod = f"{mod}.{name}"
+                    if (
+                        matched_mod is not None
+                        and (rel, matched_mod) not in self._FROZEN_LEGACY_IMPORT_PAIRS
+                    ):
+                        offenders.append(f"{rel} -> {matched_mod}")
         assert not offenders, (
             f"New callers of ADR-007 archived orchestration modules are forbidden: {offenders}"
         )
@@ -1107,8 +1149,11 @@ class TestArchivedOrchestrationBoundaryInvariants:
 
         from vibesop.core.orchestration.agent_capability import RoleToPlatformMapper
         from vibesop.core.orchestration.agent_squad_composer import AgentSquadComposer
+        from vibesop.core.orchestration.collaboration_protocol import ReviewGateProtocol
+        from vibesop.core.orchestration.commands import PlanCommandHandler
         from vibesop.core.orchestration.parallel_scheduler import ParallelScheduler
         from vibesop.core.orchestration.reorchestrator import Reorchestrator
+        from vibesop.core.orchestration.role_templates import render_role_prompt
         from vibesop.core.orchestration.tournament import TournamentRunner
         from vibesop.core.orchestration.verifier import VerifierAgent
         from vibesop.core.orchestration.workflow_engine import WorkflowEngine
@@ -1118,9 +1163,12 @@ class TestArchivedOrchestrationBoundaryInvariants:
             WorkflowEngine,
             lambda: TournamentRunner(MagicMock()),
             lambda: Reorchestrator(MagicMock()),
+            lambda: ReviewGateProtocol(MagicMock()),
             AgentSquadComposer,
             RoleToPlatformMapper,
+            lambda: render_role_prompt("reviewer", ["code-review"]),
             ParallelScheduler,
+            lambda: PlanCommandHandler(MagicMock(), MagicMock()),
             lambda: VerifierAgent(MagicMock()),
             lambda: FeaturePhaseChainGenerator(project_root=tmp_path),
             lambda: ContainerValidator(project_root=tmp_path),

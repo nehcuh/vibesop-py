@@ -15,6 +15,7 @@ from pydantic import BaseModel
 
 from vibesop.core.exceptions import LLMError
 from vibesop.core.models import AgentSquad, SquadStep
+from vibesop.core.orchestration._deprecation import warn_archived_orchestration
 
 if TYPE_CHECKING:
     from vibesop.llm.base import LLMProvider
@@ -69,6 +70,10 @@ class CollaborationProtocol(ABC):
     """Base class for multi-agent collaboration protocols."""
 
     def __init__(self, squad: AgentSquad, llm_client: LLMProvider | None = None) -> None:
+        warn_archived_orchestration(
+            type(self).__name__,
+            "host-native multi-agent collaboration (Claude Code / Orca)",
+        )
         self._squad = squad
         self._llm = llm_client
 

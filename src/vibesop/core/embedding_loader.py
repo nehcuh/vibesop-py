@@ -38,6 +38,7 @@ FASTEMBED_MODEL_ALIASES: dict[str, str] = {
         "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
     ),
 }
+_SENTENCE_TRANSFORMER_ALIASES: dict[str, str] = {v: k for k, v in FASTEMBED_MODEL_ALIASES.items()}
 
 __all__ = [
     "DEFAULT_EMBEDDING_MODEL",
@@ -81,12 +82,30 @@ def _get_fastembed_key_lock(model_name: str) -> threading.Lock:
         return lock
 
 
+def _load_fastembed_offline_first(text_embedding_cls: Any, model_name: str) -> Any:
+    """Load FastEmbed offline-first with one explicit online retry (mirrors gate40)."""
+    try:
+        return text_embedding_cls(model_name=model_name, local_files_only=True)
+    except (ImportError, KeyboardInterrupt, SystemExit, MemoryError):
+        raise
+    except TypeError:
+        # Older fastembed builds or test doubles that do not accept local_files_only.
+        return text_embedding_cls(model_name=model_name)
+    except Exception:
+        logger.debug(
+            "offline fastembed load of %r failed; retrying online (first download or broken cache)",
+            model_name,
+        )
+        return text_embedding_cls(model_name=model_name)
+
+
 def get_cached_fastembed_model(model_name: str = DEFAULT_EMBEDDING_MODEL) -> Any:
     """Return a process-wide cached ``fastembed.TextEmbedding`` singleton.
 
     Normalizes bare ``paraphrase-multilingual-MiniLM-L12-v2`` to the namespaced
-    ONNX id required by fastembed >= 0.8. Raises ``ImportError`` when fastembed
-    is not installed; failures are never cached.
+    ONNX id required by fastembed >= 0.8 and loads offline-first with one online
+    retry. Raises ``ImportError`` when fastembed is not installed; failures are
+    never cached.
     """
     from fastembed import TextEmbedding  # pyright: ignore[reportMissingImports]
 
@@ -102,7 +121,7 @@ def get_cached_fastembed_model(model_name: str = DEFAULT_EMBEDDING_MODEL) -> Any
             entry = _FASTEMBED_CACHE.get(resolved)
             if entry is not None and entry[0] is TextEmbedding:
                 return entry[1]
-        model = TextEmbedding(model_name=resolved)
+        model = _load_fastembed_offline_first(TextEmbedding, resolved)
         with _FASTEMBED_CACHE_LOCK:
             _FASTEMBED_CACHE[resolved] = (TextEmbedding, model)
             return model
@@ -120,6 +139,8 @@ def encode_texts(
     is True and installed), falling back seamlessly to the cached
     ``SentenceTransformer`` singleton. Returns ``None`` if neither optional
     ``[semantic]`` backend is available or encoding fails (fail-open).
+    Fatal errors (``MemoryError``, ``KeyboardInterrupt``, ``SystemExit``) are
+    never swallowed.
     """
     text_list = list(texts)
     if not text_list:
@@ -130,6 +151,8 @@ def encode_texts(
             fe_model = get_cached_fastembed_model(model_name)
             raw = list(fe_model.embed(text_list))
             return [v.tolist() if hasattr(v, "tolist") else [float(x) for x in v] for v in raw]
+        except (KeyboardInterrupt, SystemExit, MemoryError):
+            raise
         except ImportError:
             logger.debug("fastembed not installed; trying SentenceTransformer fallback")
         except Exception as exc:
@@ -139,6 +162,8 @@ def encode_texts(
         st_model = get_cached_sentence_transformer(model_name)
         raw_st = st_model.encode(text_list, show_progress_bar=False)
         return [v.tolist() if hasattr(v, "tolist") else [float(x) for x in v] for v in raw_st]
+    except (KeyboardInterrupt, SystemExit, MemoryError):
+        raise
     except ImportError:
         logger.debug("No optional embedding backend installed (fastembed / sentence-transformers)")
         return None
@@ -159,37 +184,42 @@ def _get_key_lock(model_name: str) -> threading.Lock:
 def get_cached_sentence_transformer(model_name: str) -> Any:
     """Return a process-wide cached SentenceTransformer for *model_name*.
 
+    Normalizes namespaced aliases (e.g. ``sentence-transformers/paraphrase-...``)
+    to the canonical bare model name so FastEmbed fallback callers share the same
+    ~470MB singleton instead of loading a duplicate copy.
+
     Delegates to :func:`load_sentence_transformer` on cache miss so offline-first
     retry semantics, exception taxonomy, and test patches on
     ``load_sentence_transformer`` or ``sentence_transformers.SentenceTransformer``
     are preserved verbatim. Failures are never cached.
     """
+    resolved = _SENTENCE_TRANSFORMER_ALIASES.get(model_name, model_name)
     # If load_sentence_transformer has been monkeypatched (e.g. in tests where
     # sentence_transformers is absent or stubbed to None), bypass importing
     # sentence_transformers and delegate directly so patches work cleanly.
     if load_sentence_transformer is not _ORIG_LOAD_SENTENCE_TRANSFORMER:
-        return load_sentence_transformer(model_name)
+        return load_sentence_transformer(resolved)
 
     from sentence_transformers import (
         SentenceTransformer,  # pyright: ignore[reportMissingImports]
     )
 
     with _MODEL_CACHE_LOCK:
-        entry = _MODEL_CACHE.get(model_name)
+        entry = _MODEL_CACHE.get(resolved)
         if entry is not None and entry[0] is SentenceTransformer:
             return entry[1]
 
     # Per-model single-flight lock prevents cold-start thundering herd
     # (multiple threads loading duplicate ~470MB MiniLM weights concurrently).
-    key_lock = _get_key_lock(model_name)
+    key_lock = _get_key_lock(resolved)
     with key_lock:
         with _MODEL_CACHE_LOCK:
-            entry = _MODEL_CACHE.get(model_name)
+            entry = _MODEL_CACHE.get(resolved)
             if entry is not None and entry[0] is SentenceTransformer:
                 return entry[1]
-        model = load_sentence_transformer(model_name)
+        model = load_sentence_transformer(resolved)
         with _MODEL_CACHE_LOCK:
-            _MODEL_CACHE[model_name] = (SentenceTransformer, model)
+            _MODEL_CACHE[resolved] = (SentenceTransformer, model)
             return model
 
 

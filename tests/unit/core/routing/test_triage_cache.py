@@ -1016,3 +1016,35 @@ class TestTriageCacheSemanticL2:
             {"skill_id": None, "confidence": 0.0, "source": "", "description": ""},
         )
         assert TriageCache.key_for("check my pull request") not in cache._vector_store.load()
+
+    def test_semantic_l2_blocks_short_and_redacted_only_queries_and_preserves_vectors_when_disabled(
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review P1-3: short queries and redacted-only paths never enter/hit L2b;
+        semantic_enabled=False never deletes vectors stored by other processes."""
+        encode_mock = MagicMock(return_value=[[1.0, 0.0, 0.0]])
+        monkeypatch.setattr("vibesop.core.routing.triage_cache.encode_texts", encode_mock)
+
+        cache = TriageCache(tmp_path)
+        # 1-2 word short queries must not be indexed or match L2b
+        cache.store("ok", _CANDIDATES, _ROUTE)
+        cache.store("/Users/alice/secret/file.py", _CANDIDATES, _ROUTE)
+        assert not cache.embeddings_path.exists()
+        encode_mock.assert_not_called()
+
+        # Store a valid 3+ token query -> persists vector
+        cache.store("check my pull request", _CANDIDATES, _ROUTE)
+        key = TriageCache.key_for("check my pull request")
+        assert key in cache._vector_store.load()
+
+        # A short query must never hit L2b
+        encode_mock.reset_mock()
+        fresh_short, _ = cache.lookup("fix", _CANDIDATES, ttl_hours=72)
+        assert fresh_short is None
+        encode_mock.assert_not_called()
+
+        # Another instance with semantic_enabled=False storing the same positive key
+        # must NOT delete the existing vector written by semantic-enabled processes.
+        disabled = TriageCache(tmp_path, semantic_enabled=False)
+        disabled.store("check my pull request", _CANDIDATES, _ROUTE)
+        assert key in cache._vector_store.load()

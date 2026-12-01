@@ -39,10 +39,10 @@
 | `core/orchestration/workflow_engine.py` | `WorkflowEngine` | 交由宿主 Agent 原生工具循环或 Orca 执行；9.0 移除 |
 | `core/orchestration/tournament.py` | `TournamentRunner` | 交由宿主原生并行探索 + 确定性测试裁决；9.0 移除 |
 | `core/orchestration/reorchestrator.py` | `Reorchestrator` | 交由宿主原生 ReAct 工具循环；9.0 移除 |
-| `core/orchestration/collaboration_protocol.py` | `ReviewGateProtocol` / `DebateProtocol` / `RedTeamProtocol` | 交由宿主多 Agent 协作；9.0 移除 |
+| `core/orchestration/collaboration_protocol.py` | `CollaborationProtocol` / `SequentialProtocol` / `ParallelProtocol` / `ReviewGateProtocol` / `DebateProtocol` | 交由宿主多 Agent 协作；9.0 移除 |
 | `core/orchestration/agent_squad_composer.py` | `AgentSquadComposer` | 单任务适配请用 `LightweightRouter` + `infer_skills_for_role`；9.0 移除 |
 | `core/orchestration/agent_capability.py` | `RoleToPlatformMapper` | 不在进程外静态指派宿主平台；9.0 移除 |
-| `core/orchestration/role_templates.py` | `ROLE_TEMPLATES` | 由技能 `SKILL.md` 承担规范；9.0 移除 |
+| `core/orchestration/role_templates.py` | `ROLE_PROMPTS` / `render_role_prompt` | 由技能 `SKILL.md` 承担规范；9.0 移除 |
 | `core/orchestration/parallel_scheduler.py` | `ParallelScheduler` | 交由宿主并发子智能体；9.0 移除 |
 | `core/orchestration/commands.py` | `PlanCommandHandler` | 零生产调用方；9.0 移除 |
 | `core/orchestration/verifier.py` | `VerifierAgent` | 纯文本 LLM 打分已被 `builtin/verify-result` 与机器证据门禁取代；9.0 移除 |

@@ -62,6 +62,7 @@ _XML_WRAPPER_RE = re.compile(
     r"^\s*<[a-zA-Z_][\w\-]*(?:\s[^>]*)?>(.*?)</[a-zA-Z_][\w\-]*>\s*$",
     re.DOTALL,
 )
+_REDACTED_TOKEN_RE = re.compile(r"\bredacted_[a-z0-9_]+\b")
 
 __all__ = [
     "MAX_ENTRIES",
@@ -145,7 +146,9 @@ class TriageCache:
         self.salt_path = Path(storage_dir) / "triage_cache.salt"
         self.embeddings_path = Path(storage_dir) / "triage_embeddings.npz"
         self._vector_store = LocalVectorStore(
-            self.embeddings_path, model_id=DEFAULT_EMBEDDING_MODEL
+            self.embeddings_path,
+            model_id=DEFAULT_EMBEDDING_MODEL,
+            blocking=False,
         )
         self.semantic_enabled = semantic_enabled
         self.semantic_similarity_threshold = semantic_similarity_threshold
@@ -432,6 +435,24 @@ class TriageCache:
         hit["_cache_similarity"] = round(best_key[0], 3)
         return hit
 
+    @classmethod
+    def _semantic_query_text(cls, query: str) -> str | None:
+        """Return cleaned text eligible for L2b semantic embedding, or ``None``.
+
+        Strips ``redacted_*`` placeholders so secret/path-dominated queries
+        cannot collide on redaction tokens, and requires at least
+        ``MIN_SIMILAR_TOKENS`` meaningful lexical tokens so short 1-2 word
+        queries (``"ok"``, ``"fix"``, ``"帮我"``) never false-hit.
+        """
+        normalized = cls.normalize_for_key(query)
+        if not normalized:
+            return None
+        tokens = [t for t in lexical_tokens(normalized) if not t.startswith("redacted_")]
+        if len(tokens) < MIN_SIMILAR_TOKENS:
+            return None
+        cleaned = " ".join(_REDACTED_TOKEN_RE.sub(" ", normalized).split())
+        return cleaned or None
+
     def _lookup_semantic(
         self,
         *,
@@ -444,6 +465,11 @@ class TriageCache:
     ) -> dict[str, Any] | None:
         """L2b optional embedding-backed semantic lookup (fail-open, zero raw text on disk)."""
         if self._has_negation(query):
+            return None
+        if not self.embeddings_path.exists():
+            return None
+        semantic_text = self._semantic_query_text(query)
+        if not semantic_text:
             return None
 
         ttl_seconds = ttl_hours * 3600
@@ -458,6 +484,8 @@ class TriageCache:
             if entry.get("candidates_hash") != cand_hash:
                 continue
             if bool(entry.get("negated", False)):
+                continue
+            if entry.get("index_similar", True) is False:
                 continue
             ts = float(entry.get("ts", 0))
             if now - ts > ttl_seconds:
@@ -476,18 +504,17 @@ class TriageCache:
         if not candidates_with_vec:
             return None
 
-        normalized = self.normalize_for_key(query)
-        if not normalized:
-            return None
-        encoded = encode_texts([normalized], model_name=DEFAULT_EMBEDDING_MODEL)
+        encoded = encode_texts([semantic_text], model_name=DEFAULT_EMBEDDING_MODEL)
         if not encoded:
             return None
-        query_vec = encoded[0]
+        query_arr = np.asarray(encoded[0], dtype=np.float32)
 
         best_entry: dict[str, Any] | None = None
         best_key: tuple[float, float] = (0.0, 0.0)
         for _entry_key, entry, ts, stored_vec in candidates_with_vec:
-            sim = cosine_similarity_vectors(query_vec, stored_vec.tolist())
+            if stored_vec.shape != query_arr.shape:
+                continue
+            sim = cosine_similarity_vectors(query_arr, stored_vec)
             cand_key = (sim, ts)
             if sim >= similarity_threshold and cand_key > best_key:
                 best_key = cand_key
@@ -537,6 +564,7 @@ class TriageCache:
                         ]
                     ),
                     "negated": is_negated,
+                    "index_similar": bool(index_similar),
                     "ts": time.time(),
                 }
                 if index_similar and route.get("skill_id") and not is_negated:
@@ -563,25 +591,19 @@ class TriageCache:
         # L2b semantic vector persistence runs outside triage_cache.lock so
         # optional embedding inference never blocks concurrent JSON cache IO.
         try:
-            can_index_semantic = (
-                self.semantic_enabled
-                and index_similar
-                and bool(route.get("skill_id"))
-                and not is_negated
-            )
-            if can_index_semantic:
-                normalized = self.normalize_for_key(query)
-                encoded = (
-                    encode_texts([normalized], model_name=DEFAULT_EMBEDDING_MODEL)
-                    if normalized
-                    else None
-                )
+            entry_eligible = bool(index_similar and route.get("skill_id") and not is_negated)
+            semantic_text = self._semantic_query_text(query) if entry_eligible else None
+            if self.semantic_enabled and semantic_text is not None:
+                encoded = encode_texts([semantic_text], model_name=DEFAULT_EMBEDDING_MODEL)
                 if encoded:
                     vec = np.asarray(encoded[0], dtype=np.float32)
                     self._vector_store.merge_and_save({entry_key: vec}, drop_keys=evicted_keys)
                     return
+            # Only prune entry_key when the entry itself became ineligible (e.g.
+            # overwritten with negative/negated/context-wrapped), NEVER merely
+            # because this instance has semantic_enabled=False.
             drop_keys = list(evicted_keys)
-            if not can_index_semantic:
+            if not entry_eligible:
                 drop_keys.append(entry_key)
             if drop_keys and self.embeddings_path.exists():
                 self._vector_store.merge_and_save({}, drop_keys=drop_keys)
