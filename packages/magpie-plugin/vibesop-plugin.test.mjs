@@ -607,6 +607,15 @@ test('custom skillDirs option routes external local skills in offline fallback a
       { ...ctx, session: 'ext-dir-forged', state: {} },
     );
     assert.equal(forgedOut, undefined);
+
+    // Explicit relative skillDirs also resolves against project cwd (differing from process.cwd())
+    const { discoverSkills } = await import('./local-engine.mjs');
+    assert.notEqual(path.resolve(process.cwd()), path.resolve(tmpBase));
+    const discovered = discoverSkills({ cwd: tmpBase, skillDirs: ['external-pack'] });
+    assert.deepEqual(
+      discovered.map((s) => s.id),
+      ['ext/k8s-canary'],
+    );
   } finally {
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }

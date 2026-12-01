@@ -594,12 +594,12 @@ function expandHomePath(rawPath) {
   return s;
 }
 
-function normalizeExtraSkillDirs(extraSkillDirs, cwd = '') {
-  if (!Array.isArray(extraSkillDirs)) return [];
+function resolveSkillDirList(dirs, cwd = '', { allowProcessCwd = false } = {}) {
+  if (!Array.isArray(dirs)) return [];
   const baseCwd = typeof cwd === 'string' && cwd.trim() ? path.resolve(cwd.trim()) : '';
   const out = [];
   const seen = new Set();
-  for (const raw of extraSkillDirs) {
+  for (const raw of dirs) {
     if (out.length >= 16) break;
     if (typeof raw !== 'string') continue;
     const expanded = expandHomePath(raw);
@@ -608,8 +608,9 @@ function normalizeExtraSkillDirs(extraSkillDirs, cwd = '') {
     if (path.isAbsolute(expanded)) {
       resolved = path.resolve(expanded);
     } else if (baseCwd) {
-      // Resolve relative skillDirs against the project cwd, not Magpie's process CWD
       resolved = path.resolve(baseCwd, expanded);
+    } else if (allowProcessCwd) {
+      resolved = path.resolve(expanded);
     } else {
       continue;
     }
@@ -627,8 +628,8 @@ function normalizeExtraSkillDirs(extraSkillDirs, cwd = '') {
 export function discoverSkills({ cwd = '', skillDirs = null, extraSkillDirs = [] } = {}) {
   const roots =
     Array.isArray(skillDirs) && skillDirs.length > 0
-      ? skillDirs.map((d) => path.resolve(expandHomePath(String(d))))
-      : [...defaultSkillRoots(cwd), ...normalizeExtraSkillDirs(extraSkillDirs, cwd)];
+      ? resolveSkillDirList(skillDirs, cwd, { allowProcessCwd: true })
+      : [...defaultSkillRoots(cwd), ...resolveSkillDirList(extraSkillDirs, cwd)];
 
   const skills = [];
   const seenIds = new Set();
@@ -820,19 +821,25 @@ function buildCatalogIndex(skills) {
 }
 
 function getCatalog({ cwd = '', skillDirs = null, extraSkillDirs = [] } = {}) {
-  const normalizedExtra = normalizeExtraSkillDirs(extraSkillDirs, cwd);
+  const normalizedExplicit =
+    Array.isArray(skillDirs) && skillDirs.length > 0
+      ? resolveSkillDirList(skillDirs, cwd, { allowProcessCwd: true })
+      : null;
+  const normalizedExtra = resolveSkillDirList(extraSkillDirs, cwd);
   const key = JSON.stringify({
     cwd: typeof cwd === 'string' ? cwd.trim() : '',
-    skillDirs: Array.isArray(skillDirs)
-      ? skillDirs.map((d) => path.resolve(expandHomePath(String(d))))
-      : null,
+    skillDirs: normalizedExplicit,
     extraSkillDirs: normalizedExtra,
   });
   const cached = catalogCache.get(key);
   if (cached && Date.now() - cached.builtAt < CATALOG_TTL_MS) {
     return { key, catalog: cached };
   }
-  const skills = discoverSkills({ cwd, skillDirs, extraSkillDirs: normalizedExtra });
+  const skills = discoverSkills({
+    cwd,
+    skillDirs: normalizedExplicit,
+    extraSkillDirs: normalizedExtra,
+  });
   const catalog = buildCatalogIndex(skills);
   catalogCache.delete(key);
   catalogCache.set(key, catalog);
