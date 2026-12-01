@@ -18,7 +18,7 @@ from rich.table import Table
 
 from vibesop.core.prompt_chain import (
     ContainerValidator,
-    PromptChainGenerator,
+    FeaturePhaseChainGenerator,
 )
 
 logger = logging.getLogger(__name__)
@@ -44,7 +44,7 @@ def diagnose(
     """Phase 0: 扇出诊断，输出文件清单。"""
     file_list = [f.strip() for f in files.split(",") if f.strip()]
     with console.status("[bold cyan]扫描文件..."):
-        generator = PromptChainGenerator()
+        generator = FeaturePhaseChainGenerator()
         report = generator.diagnose(files=file_list, feature_context=feature)
 
     console.print(
@@ -79,7 +79,7 @@ def generate(
 ) -> None:
     """Phase 1-N: 生成分阶段提示词文件。"""
     with console.status(f"[bold cyan]生成提示词链: {feature}"):
-        generator = PromptChainGenerator()
+        generator = FeaturePhaseChainGenerator()
         prompts = generator.generate(feature=feature, output_dir=output_dir)
 
     table = Table(title=f"📝 提示词链 — {feature}")
@@ -186,7 +186,7 @@ def run(
     # Step 1: 诊断
     with console.status("[bold cyan]Step 1/3: 扇出诊断..."):
         file_list = [f.strip() for f in files.split(",") if f.strip()]
-        generator = PromptChainGenerator()
+        generator = FeaturePhaseChainGenerator()
         diagnosis = generator.diagnose(files=file_list, feature_context=feature)
     console.print(f"  ✅ 诊断完成（{len(diagnosis.files_read)} 个文件）\n")
 

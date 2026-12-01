@@ -1,7 +1,7 @@
-"""Prompt Chain Generator — 生成多阶段 Claude Code 提示词。
+"""Feature Phase Chain Generator — 生成多阶段 Claude Code 提示词。
 
 Public API:
-    generator = PromptChainGenerator(project_root=".")
+    generator = FeaturePhaseChainGenerator(project_root=".")
     report = generator.diagnose(files=["src/core/*.py"], feature_context="Multi-Agent Squad")
     prompts = generator.generate(feature="Multi-Agent Squad", diagnosis=report, output_dir="./prompts")
 """
@@ -55,12 +55,15 @@ class PhasePrompt:
     output_path: Path
 
 
-class PromptChainGenerator:
-    """为复杂功能生成多阶段 Claude Code Prompt Chain。
+class FeaturePhaseChainGenerator:
+    """为复杂功能生成多阶段 Claude Code Prompt Chain（Phase 0–6 功能脚手架模板）。
+
+    注意：基于 ``ExecutionPlan`` 的通用提示词链生成器为
+    ``vibesop.core.orchestration.prompt_chain_generator.PromptChainGenerator``。
 
     用法::
 
-        generator = PromptChainGenerator(project_root="/path/to/project")
+        generator = FeaturePhaseChainGenerator(project_root="/path/to/project")
         report = generator.diagnose(files=["src/core/*.py"])
         prompts = generator.generate(
             feature="Multi-Agent Squad 支持",
@@ -599,3 +602,26 @@ vibe prompt-chain validate --json
         text = re.sub(r"[\s_]+", "-", text)
         text = text.strip("-")
         return text[:50]
+
+
+__all__ = [
+    "DiagnosisReport",
+    "FeaturePhaseChainGenerator",
+    "PhasePrompt",
+]
+
+
+def __getattr__(name: str) -> Any:
+    if name == "PromptChainGenerator":
+        import warnings
+
+        warnings.warn(
+            "vibesop.core.prompt_chain.generator.PromptChainGenerator has been renamed "
+            "to FeaturePhaseChainGenerator (scheduled for alias removal in 9.0). "
+            "For ExecutionPlan-based prompt chains, import "
+            "vibesop.core.orchestration.prompt_chain_generator.PromptChainGenerator.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return FeaturePhaseChainGenerator
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -1043,3 +1043,26 @@ class TestExceptionsAndPublicExportsInvariants:
             {"default_strategy": "parallel", "degradation_fallback_always_ask": False}
         )
         assert legacy.degradation_enabled is True
+
+    def test_single_canonical_prompt_chain_generator_class_definition(self) -> None:
+        import pytest
+
+        from vibesop.core import prompt_chain
+        from vibesop.core.orchestration.prompt_chain_generator import PromptChainGenerator
+        from vibesop.core.prompt_chain import FeaturePhaseChainGenerator
+
+        # Exactly one `class PromptChainGenerator` across the entire codebase
+        canonical = (SRC_ROOT / "core" / "orchestration" / "prompt_chain_generator.py").resolve()
+        offenders: list[str] = []
+        for py_file in sorted(SRC_ROOT.rglob("*.py")):
+            if py_file.resolve() == canonical:
+                continue
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ClassDef) and node.name == "PromptChainGenerator":
+                    offenders.append(f"{py_file.relative_to(SRC_ROOT)}:{node.lineno}")
+        assert not offenders, f"Duplicate class PromptChainGenerator found: {offenders}"
+        assert PromptChainGenerator is not FeaturePhaseChainGenerator
+        # 1-version deprecated alias emits DeprecationWarning and resolves cleanly
+        with pytest.warns(DeprecationWarning, match="FeaturePhaseChainGenerator"):
+            assert prompt_chain.PromptChainGenerator is FeaturePhaseChainGenerator

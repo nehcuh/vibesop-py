@@ -1,4 +1,4 @@
-"""Tests for PromptChainGenerator."""
+"""Tests for FeaturePhaseChainGenerator."""
 
 from __future__ import annotations
 
@@ -6,8 +6,8 @@ from pathlib import Path
 
 from vibesop.core.prompt_chain import (
     DiagnosisReport,
+    FeaturePhaseChainGenerator,
     PhasePrompt,
-    PromptChainGenerator,
 )
 
 
@@ -15,28 +15,28 @@ class TestSlugify:
     """ASCII-only slug generation with Chinese fallback."""
 
     def test_ascii_lowercase(self) -> None:
-        assert PromptChainGenerator._slugify("Fan-Out Diagnosis") == "fan-out-diagnosis"
+        assert FeaturePhaseChainGenerator._slugify("Fan-Out Diagnosis") == "fan-out-diagnosis"
 
     def test_punctuation_stripped(self) -> None:
-        assert PromptChainGenerator._slugify("hello, world!") == "hello-world"
+        assert FeaturePhaseChainGenerator._slugify("hello, world!") == "hello-world"
 
     def test_pure_chinese_returns_empty(self) -> None:
-        assert PromptChainGenerator._slugify("扇出诊断") == ""
+        assert FeaturePhaseChainGenerator._slugify("扇出诊断") == ""
 
     def test_mixed_keeps_ascii_only(self) -> None:
         # Chinese chars dropped, English kept.
-        assert PromptChainGenerator._slugify("Phase 0 扇出诊断") == "phase-0"
+        assert FeaturePhaseChainGenerator._slugify("Phase 0 扇出诊断") == "phase-0"
 
     def test_length_cap(self) -> None:
         long = "a" * 100
-        assert len(PromptChainGenerator._slugify(long)) == 50
+        assert len(FeaturePhaseChainGenerator._slugify(long)) == 50
 
 
 class TestDiagnose:
     """Phase 0 file expansion."""
 
     def test_diagnose_empty_files(self, tmp_path: Path) -> None:
-        gen = PromptChainGenerator(project_root=tmp_path)
+        gen = FeaturePhaseChainGenerator(project_root=tmp_path)
         report = gen.diagnose(files=[], feature_context="test")
         assert isinstance(report, DiagnosisReport)
         assert report.files_read == []
@@ -48,12 +48,12 @@ class TestDiagnose:
         (tmp_path / "src" / "b.py").write_text("# b", encoding="utf-8")
         (tmp_path / "src" / "c.txt").write_text("ignore me", encoding="utf-8")
 
-        gen = PromptChainGenerator(project_root=tmp_path)
+        gen = FeaturePhaseChainGenerator(project_root=tmp_path)
         report = gen.diagnose(files=["src/*.py"], feature_context="test")
         assert sorted(report.files_read) == ["src/a.py", "src/b.py"]
 
     def test_diagnose_rejects_parent_traversal(self, tmp_path: Path) -> None:
-        gen = PromptChainGenerator(project_root=tmp_path)
+        gen = FeaturePhaseChainGenerator(project_root=tmp_path)
         report = gen.diagnose(files=["../etc/passwd"], feature_context="x")
         # ../ is explicitly skipped — no files matched
         assert report.files_read == []
@@ -61,7 +61,7 @@ class TestDiagnose:
     def test_diagnose_deduplicates(self, tmp_path: Path) -> None:
         (tmp_path / "src").mkdir()
         (tmp_path / "src" / "a.py").write_text("# a", encoding="utf-8")
-        gen = PromptChainGenerator(project_root=tmp_path)
+        gen = FeaturePhaseChainGenerator(project_root=tmp_path)
         report = gen.diagnose(files=["src/a.py", "src/*.py"], feature_context="x")
         # Same file matched twice via direct + glob → only once in output
         assert report.files_read == ["src/a.py"]
@@ -71,7 +71,7 @@ class TestGenerate:
     """Phase 1-N prompt file generation."""
 
     def test_generate_creates_seven_files(self, tmp_path: Path) -> None:
-        gen = PromptChainGenerator(project_root=tmp_path)
+        gen = FeaturePhaseChainGenerator(project_root=tmp_path)
         out = tmp_path / "prompts"
         prompts = gen.generate(feature="X", output_dir=out)
         assert len(prompts) == 7
@@ -82,7 +82,7 @@ class TestGenerate:
         assert phases == [0, 1, 2, 3, 4, 5, 6]
 
     def test_generate_filenames_are_ascii(self, tmp_path: Path) -> None:
-        gen = PromptChainGenerator(project_root=tmp_path)
+        gen = FeaturePhaseChainGenerator(project_root=tmp_path)
         out = tmp_path / "prompts"
         prompts = gen.generate(feature="X", output_dir=out)
         for prompt in prompts:
@@ -91,7 +91,7 @@ class TestGenerate:
             assert name.isascii(), f"Non-ASCII filename: {name}"
 
     def test_generate_final_phase_named_consistently(self, tmp_path: Path) -> None:
-        gen = PromptChainGenerator(project_root=tmp_path)
+        gen = FeaturePhaseChainGenerator(project_root=tmp_path)
         out = tmp_path / "prompts"
         prompts = gen.generate(feature="X", output_dir=out)
         final = prompts[-1]
@@ -99,7 +99,7 @@ class TestGenerate:
         assert final.output_path.name == "final-e2e-validation.md"
 
     def test_generate_phase_zero_includes_files_table(self, tmp_path: Path) -> None:
-        gen = PromptChainGenerator(project_root=tmp_path)
+        gen = FeaturePhaseChainGenerator(project_root=tmp_path)
         (tmp_path / "src").mkdir()
         (tmp_path / "src" / "router.py").write_text("# router", encoding="utf-8")
         report = gen.diagnose(files=["src/*.py"], feature_context="test")
@@ -111,14 +111,14 @@ class TestGenerate:
         assert "src/router.py" in phase_zero.content
 
     def test_generate_phase_n_includes_feature_name(self, tmp_path: Path) -> None:
-        gen = PromptChainGenerator(project_root=tmp_path)
+        gen = FeaturePhaseChainGenerator(project_root=tmp_path)
         out = tmp_path / "prompts"
         prompts = gen.generate(feature="Multi-Agent Squad", output_dir=out)
         for prompt in prompts[1:6]:  # Phase 1-5
             assert "Multi-Agent Squad" in prompt.content
 
     def test_generate_final_includes_validation_steps(self, tmp_path: Path) -> None:
-        gen = PromptChainGenerator(project_root=tmp_path)
+        gen = FeaturePhaseChainGenerator(project_root=tmp_path)
         out = tmp_path / "prompts"
         prompts = gen.generate(feature="X", output_dir=out)
         final = prompts[-1]
@@ -134,7 +134,7 @@ class TestGenerate:
         Round 2 found: indexer _llm_factory bypassed ~/.vibe/config.toml
         Round 3 found: AgentRuntime ORCHESTRATE branch doesn't propagate analysis
         """
-        gen = PromptChainGenerator(project_root=tmp_path)
+        gen = FeaturePhaseChainGenerator(project_root=tmp_path)
         out = tmp_path / "prompts"
         prompts = gen.generate(feature="X", output_dir=out)
         final = prompts[-1]
@@ -161,14 +161,14 @@ class TestGenerate:
             '[project]\nname = "my-test-project"\nversion = "0.1.0"\n',
             encoding="utf-8",
         )
-        gen = PromptChainGenerator(project_root=tmp_path)
+        gen = FeaturePhaseChainGenerator(project_root=tmp_path)
         out = tmp_path / "prompts"
         prompts = gen.generate(feature="X", output_dir=out)
         assert "my-test-project" in prompts[0].content
 
     def test_generate_falls_back_to_dirname(self, tmp_path: Path) -> None:
         # No pyproject.toml → use directory name
-        gen = PromptChainGenerator(project_root=tmp_path)
+        gen = FeaturePhaseChainGenerator(project_root=tmp_path)
         out = tmp_path / "prompts"
         prompts = gen.generate(feature="X", output_dir=out)
         assert tmp_path.name in prompts[0].content
