@@ -16,6 +16,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import { resetLocalEngineCaches, routeLocally } from './local-engine.mjs';
 import {
   appendToLatestUserTurn,
   detectSkillAdoption,
@@ -37,6 +38,7 @@ const daemonBackoffUntil = new Map();
 export function resetState() {
   sessionCache.clear();
   daemonBackoffUntil.clear();
+  resetLocalEngineCaches();
 }
 
 export function isLoopbackUrl(rawUrl) {
@@ -185,11 +187,11 @@ async function callDaemonRoute(opts, payload, signal) {
 }
 
 /**
- * Optional local fallback hook (populated in M3 by local-engine.mjs).
+ * Local fallback router (defaults to pure-JS `routeLocally`; overridable for tests).
  */
-let _localFallbackFn = null;
+let _localFallbackFn = routeLocally;
 export function setLocalFallback(fn) {
-  _localFallbackFn = typeof fn === 'function' ? fn : null;
+  _localFallbackFn = typeof fn === 'function' ? fn : routeLocally;
 }
 
 export async function onRequest(body, ctx) {

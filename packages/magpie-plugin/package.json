@@ -10,6 +10,7 @@
   "main": "./tools.mjs",
   "files": [
     "protocol.mjs",
+    "local-engine.mjs",
     "vibesop.hooks.mjs",
     "tools.mjs",
     "page",
