@@ -1,15 +1,17 @@
 {
-  "name": "@vibesop/magpie-plugin",
+  "name": "@vibesop/vibesop",
   "version": "0.1.0",
   "description": "Dynamic task-to-skill routing, sub-agent SOP adaptation, skill security auditing, and deterministic delivery verification for Magpie.",
   "type": "module",
   "license": "MIT",
+  "engines": {
+    "node": ">=20.3.0"
+  },
   "main": "./tools.mjs",
   "files": [
     "protocol.mjs",
     "vibesop.hooks.mjs",
     "tools.mjs",
-    "local-engine.mjs",
     "page",
     "README.md"
   ],
@@ -36,10 +38,15 @@
         "zh": "VibeSOP 技能路由"
       },
       "file": "page/index.html",
-      "icon": "page/icon.svg"
+      "icon": "page/icon.svg",
+      "service": {
+        "port": 3489,
+        "option": "port"
+      }
     },
     "options": {
       "enabled": true,
+      "port": 3489,
       "daemonUrl": "http://127.0.0.1:3489",
       "authTokenEnv": "VIBE_SERVE_TOKEN",
       "gatewayTimeoutMs": 1200,

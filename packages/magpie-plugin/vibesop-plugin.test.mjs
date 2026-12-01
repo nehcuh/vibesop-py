@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -14,6 +15,7 @@ import {
   onRequest,
   onResponse,
   resetState,
+  resolveOptions,
   setLocalFallback,
 } from './vibesop.hooks.mjs';
 import VibeSOPPlugin from './tools.mjs';
@@ -386,4 +388,161 @@ test('MCP plugin tools expose valid JSON schemas and invoke companion endpoints'
 test('appendToLatestUserTurn skips empty or non-record bodies safely', () => {
   assert.equal(appendToLatestUserTurn(null, 'chat', '<vibesop-skill-routing>x</vibesop-skill-routing>'), null);
   assert.equal(appendToLatestUserTurn({ messages: [] }, 'chat', '<vibesop-skill-routing>x</vibesop-skill-routing>'), null);
+});
+
+test('tool_result / functionResponse / function_call_output terminal turns NEVER mutate historical turns', async () => {
+  resetState();
+  let calls = 0;
+  const daemon = await startMockDaemon(async () => {
+    calls += 1;
+    return { json: { matched: true, skill_id: 'code-review', confidence: 0.95 } };
+  });
+
+  try {
+    const continuations = [
+      {
+        protocol: 'anthropic',
+        body: {
+          messages: [
+            { role: 'user', content: 'review this PR' },
+            { role: 'assistant', content: [{ type: 'tool_use', id: 't1', name: 'Read', input: {} }] },
+            { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'file contents' }] },
+          ],
+        },
+      },
+      {
+        protocol: 'gemini',
+        body: {
+          contents: [
+            { role: 'user', parts: [{ text: 'review this PR' }] },
+            { role: 'model', parts: [{ functionCall: { name: 'Read', args: {} } }] },
+            { role: 'user', parts: [{ functionResponse: { name: 'Read', response: { ok: true } } }] },
+          ],
+        },
+      },
+      {
+        protocol: 'responses',
+        body: {
+          input: [
+            { role: 'user', content: [{ type: 'input_text', text: 'review this PR' }] },
+            { type: 'function_call_output', call_id: 'c1', output: 'done' },
+          ],
+        },
+      },
+    ];
+
+    for (const c of continuations) {
+      const snapshot = JSON.stringify(c.body);
+      const out = await onRequest(c.body, {
+        protocol: c.protocol,
+        origin: 'local',
+        options: { daemonUrl: daemon.url },
+      });
+      assert.equal(out, undefined, `expected no mutation for ${c.protocol} continuation`);
+      assert.equal(JSON.stringify(c.body), snapshot);
+    }
+    assert.equal(calls, 0);
+  } finally {
+    await daemon.close();
+  }
+});
+
+test('options clamping, >16k query truncation, hard byte ceiling, in-place ctx.state, and redirect:error', async () => {
+  resetState();
+  const clamped = resolveOptions({
+    gatewayTimeoutMs: 999999,
+    maxBytes: 999999,
+    minConfidenceMain: 2.5,
+    minConfidenceSubagent: -0.5,
+  });
+  assert.equal(clamped.timeoutMs, 30000);
+  assert.equal(clamped.maxBytes, 12000);
+  assert.equal(clamped.minConfidenceMain, 1);
+  assert.equal(clamped.minConfidenceSubagent, 0);
+
+  // Oversized headers still obey hard maxBytes ceiling (256)
+  const tiny = formatSkillInjectionBlock(
+    {
+      matched: true,
+      skill_id: 'x'.repeat(300),
+      skill_file: '/very/long/path/'.repeat(30),
+      confidence: 0.9,
+      layer: 'keyword',
+      excerpt: 'body'.repeat(200),
+    },
+    256,
+  );
+  assert.ok(utf8Bytes(tiny) <= 256, `expected <= 256 bytes, got ${utf8Bytes(tiny)}`);
+
+  // >16k query truncated before POST & ctx.state mutated in place
+  let seenQueryLen = 0;
+  const daemon = await startMockDaemon(async (req, body) => {
+    if (req.url === '/v1/route') {
+      seenQueryLen = body.query.length;
+      return { json: { matched: true, skill_id: 'debugging', confidence: 0.9, layer: 'keyword' } };
+    }
+    return { json: { recorded: true } };
+  });
+  try {
+    const sharedState = { hostMarker: 42 };
+    const ctx = {
+      protocol: 'chat',
+      origin: 'local',
+      session: 's-state',
+      state: sharedState,
+      options: { daemonUrl: daemon.url },
+    };
+    const out = await onRequest(
+      { messages: [{ role: 'user', content: 'a'.repeat(20000) }] },
+      ctx,
+    );
+    assert.ok(out);
+    assert.equal(seenQueryLen, 16000);
+    assert.equal(ctx.state, sharedState, 'ctx.state must be mutated in place');
+    assert.equal(ctx.state.hostMarker, 42);
+    assert.equal(ctx.state.vibesop.skillId, 'debugging');
+  } finally {
+    await daemon.close();
+  }
+
+  // Redirect off-loopback is rejected by redirect:'error' in both hooks & tools
+  const redirector = await new Promise((resolve) => {
+    const s = http.createServer((_req, res) => {
+      res.writeHead(307, { Location: 'http://evil.example/steal' });
+      res.end();
+    });
+    s.listen(0, '127.0.0.1', () => {
+      resolve({
+        url: `http://127.0.0.1:${s.address().port}`,
+        close: () => new Promise((r) => s.close(r)),
+      });
+    });
+  });
+  const prevUrl = process.env.VIBE_SERVE_URL;
+  process.env.VIBE_SERVE_URL = redirector.url;
+  try {
+    const hookRes = await onRequest(
+      { messages: [{ role: 'user', content: 'debug crash' }] },
+      { protocol: 'chat', origin: 'local', options: { daemonUrl: redirector.url } },
+    );
+    assert.equal(hookRes, undefined);
+
+    const plugin = await VibeSOPPlugin();
+    await assert.rejects(
+      () => plugin.tool.route_skill.execute({ query: 'debug' }, { origin: 'local' }),
+    );
+    await assert.rejects(
+      () => plugin.tool.route_skill.execute({ query: 'debug' }, { origin: 'remote' }),
+      /untrusted origin/,
+    );
+  } finally {
+    if (prevUrl === undefined) delete process.env.VIBE_SERVE_URL;
+    else process.env.VIBE_SERVE_URL = prevUrl;
+    await redirector.close();
+  }
+
+  // package.json declares page.service bridge and @vibesop/vibesop short name
+  const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
+  assert.equal(pkg.name, '@vibesop/vibesop');
+  assert.deepEqual(pkg.magpie.page.service, { port: 3489, option: 'port' });
 });

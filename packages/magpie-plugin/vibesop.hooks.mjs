@@ -6,13 +6,13 @@
  *
  * - Trust gate: serves only host-derived `local` and `magpie-key` origins by
  *   default (never leaks local workspace skills to remote/gateway-key callers).
- * - Loopback SSRF guard: `daemonUrl` must point to 127.0.0.1 / localhost / ::1.
- * - Prompt-Cache-Safe: appends `<vibesop-skill-routing>` ONLY to the latest
- *   user turn, leaving system prompts, tools, model, stream, and history intact.
- * - Sub-agent aware: consumes `ctx.kind === "subagent"` to apply focused SOP
- *   thresholds for sub-agents while keeping main-session routing restrained.
- * - Fail-open & circuit-backed: daemon outage enters a backoff window so hooks
- *   pay 0ms when `vibe serve` is stopped (and cleanly supports M3 local fallback).
+ * - Loopback SSRF guard + `redirect: 'error'` on fetch.
+ * - Prompt-Cache-Safe: appends `<vibesop-skill-routing>` ONLY to a terminal
+ *   text-bearing user turn; tool_result-only continuations are never mutated.
+ * - Options are clamped to companion daemon schema bounds (`maxBytes ∈ [256, 12000]`,
+ *   `minConfidence ∈ [0, 1]`, `query ≤ 16000` chars) to avoid silent HTTP 422s.
+ * - `ctx.state` is mutated in place so host references remain linked across
+ *   `onRequest` and `onResponse`.
  */
 
 import { createHash } from 'node:crypto';
@@ -23,18 +23,20 @@ import {
   formatSkillInjectionBlock,
 } from './protocol.mjs';
 
-const DEFAULT_DAEMON_URL = 'http://127.0.0.1:3489';
+const DEFAULT_PORT = 3489;
 const DEFAULT_TIMEOUT_MS = 1200;
 const DEFAULT_BACKOFF_MS = 30000;
 const MAX_SESSIONS = 512;
+const SESSION_TTL_MS = 30 * 60 * 1000;
+const MAX_QUERY_CHARS = 16000;
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 
 const sessionCache = new Map();
-let daemonDownUntil = 0;
+const daemonBackoffUntil = new Map();
 
 export function resetState() {
   sessionCache.clear();
-  daemonDownUntil = 0;
+  daemonBackoffUntil.clear();
 }
 
 export function isLoopbackUrl(rawUrl) {
@@ -47,28 +49,36 @@ export function isLoopbackUrl(rawUrl) {
   }
 }
 
+function clampNumber(val, min, max, fallback) {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(min, Math.min(max, num));
+}
+
 export function resolveOptions(raw = {}) {
   const opts = raw && typeof raw === 'object' ? raw : {};
   const rawTimeout = Number(opts.gatewayTimeoutMs);
   const timeoutMs = Number.isInteger(rawTimeout)
     ? Math.max(100, Math.min(30000, rawTimeout))
     : DEFAULT_TIMEOUT_MS;
-  const rawBackoff = Number(opts.backoffMs);
-  const backoffMs =
-    Number.isFinite(rawBackoff) && rawBackoff >= 0 ? Math.min(300000, rawBackoff) : DEFAULT_BACKOFF_MS;
-  const daemonUrl = String(opts.daemonUrl || DEFAULT_DAEMON_URL).trim().replace(/\/+$/, '');
+  const backoffMs = clampNumber(opts.backoffMs, 0, 300000, DEFAULT_BACKOFF_MS);
+  const port = Number.isInteger(Number(opts.port))
+    ? Math.max(1, Math.min(65535, Number(opts.port)))
+    : DEFAULT_PORT;
+  const daemonUrl = String(opts.daemonUrl || `http://127.0.0.1:${port}`)
+    .trim()
+    .replace(/\/+$/, '');
   return {
     enabled: opts.enabled !== false,
+    port,
     daemonUrl,
     authTokenEnv: String(opts.authTokenEnv || 'VIBE_SERVE_TOKEN').trim(),
     timeoutMs,
     backoffMs,
     subagentOnly: opts.subagentOnly === true,
-    minConfidenceMain:
-      typeof opts.minConfidenceMain === 'number' ? opts.minConfidenceMain : 0.72,
-    minConfidenceSubagent:
-      typeof opts.minConfidenceSubagent === 'number' ? opts.minConfidenceSubagent : 0.6,
-    maxBytes: typeof opts.maxBytes === 'number' ? opts.maxBytes : 3200,
+    minConfidenceMain: clampNumber(opts.minConfidenceMain, 0, 1, 0.72),
+    minConfidenceSubagent: clampNumber(opts.minConfidenceSubagent, 0, 1, 0.6),
+    maxBytes: Math.round(clampNumber(opts.maxBytes, 256, 12000, 3200)),
     allowAiTriage: opts.allowAiTriage === true,
     observeAdoption: opts.observeAdoption !== false,
     trustRemote: opts.trustRemote === true,
@@ -79,6 +89,16 @@ export function resolveOptions(raw = {}) {
 function isTrustedOrigin(ctx, opts) {
   if (opts.trustRemote) return true;
   return ctx?.origin === 'local' || ctx?.origin === 'magpie-key';
+}
+
+function getSessionEntry(key) {
+  const entry = sessionCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.ts > SESSION_TTL_MS) {
+    sessionCache.delete(key);
+    return null;
+  }
+  return entry;
 }
 
 function retainSession(key, value) {
@@ -114,35 +134,58 @@ function turnFingerprint(session, cwd, query) {
     .slice(0, 16);
 }
 
+function isBackedOff(daemonUrl) {
+  const until = daemonBackoffUntil.get(daemonUrl) || 0;
+  return Date.now() < until;
+}
+
+function armBackoff(daemonUrl, backoffMs) {
+  if (backoffMs > 0) {
+    daemonBackoffUntil.set(daemonUrl, Date.now() + backoffMs);
+  }
+}
+
 async function callDaemonRoute(opts, payload, signal) {
   if (!isLoopbackUrl(opts.daemonUrl)) {
     return null;
   }
-  if (Date.now() < daemonDownUntil) {
+  if (isBackedOff(opts.daemonUrl)) {
     return null;
   }
+  let resp;
   try {
-    const resp = await fetch(`${opts.daemonUrl}/v1/route`, {
+    resp = await fetch(`${opts.daemonUrl}/v1/route`, {
       method: 'POST',
       headers: buildAuthHeaders(opts),
       body: JSON.stringify(payload),
+      redirect: 'error',
       signal: composeSignal(signal, opts.timeoutMs),
     });
-    if (!resp.ok) return null;
+  } catch {
+    if (!signal?.aborted) {
+      armBackoff(opts.daemonUrl, opts.backoffMs);
+    }
+    return null;
+  }
+
+  if (!resp.ok) {
+    // Arm backoff on server outages/auth failures so outage paths don't repeatedly stall
+    if (resp.status >= 500 || resp.status === 401 || resp.status === 403) {
+      armBackoff(opts.daemonUrl, opts.backoffMs);
+    }
+    return null;
+  }
+
+  try {
     const data = await resp.json();
     return data && typeof data === 'object' ? data : null;
-  } catch (err) {
-    // Only trip backoff on connectivity failures (not caller abort)
-    if (!signal?.aborted) {
-      daemonDownUntil = Date.now() + opts.backoffMs;
-    }
+  } catch {
     return null;
   }
 }
 
 /**
  * Optional local fallback hook (populated in M3 by local-engine.mjs).
- * Kept as a clean seam so M2 fails open with 0ms overhead when daemon is offline.
  */
 let _localFallbackFn = null;
 export function setLocalFallback(fn) {
@@ -161,20 +204,19 @@ export async function onRequest(body, ctx) {
   const latest = findLatestUserTurn(body, protocol);
   if (!latest || latest.hasOwnBlock) return undefined;
 
-  // Prefer Magpie's host-extracted query (which excludes client env notices),
-  // falling back to the cleaned latest user turn text.
-  const query =
+  const rawQuery =
     typeof ctx?.query === 'string' && ctx.query.trim()
       ? ctx.query.trim()
       : latest.cleanText;
+  const query = rawQuery.slice(0, MAX_QUERY_CHARS).trim();
   if (!query) return undefined;
 
   const sessionKey = ctx?.session ? `${ctx.session}:${ctx.kind || 'main'}` : '';
   const fp = turnFingerprint(sessionKey, ctx?.cwd, query);
-  const prior = sessionKey ? sessionCache.get(sessionKey) : null;
+  const prior = sessionKey ? getSessionEntry(sessionKey) : null;
 
   const minConfidence = isSubagent ? opts.minConfidenceSubagent : opts.minConfidenceMain;
-  const startedAt = Date.now();
+  const routeStartedAt = Date.now();
 
   let routeResult = await callDaemonRoute(
     opts,
@@ -190,6 +232,7 @@ export async function onRequest(body, ctx) {
     },
     ctx?.signal,
   );
+  const routeLatencyMs = Math.max(0, Date.now() - routeStartedAt);
 
   let usedLocalFallback = false;
   if (!routeResult && opts.localFallback && _localFallbackFn) {
@@ -211,8 +254,6 @@ export async function onRequest(body, ctx) {
     return undefined;
   }
 
-  // Avoid repeatedly injecting the identical skill into the exact same session
-  // on back-to-back tool-continuation turns with unchanged prompt fingerprint.
   if (prior && prior.skillId === routeResult.skill_id && prior.fp === fp) {
     return undefined;
   }
@@ -232,14 +273,15 @@ export async function onRequest(body, ctx) {
   }
 
   if (ctx && typeof ctx === 'object') {
-    ctx.state = {
-      ...(ctx.state && typeof ctx.state === 'object' ? ctx.state : {}),
-      vibesop: {
-        skillId: routeResult.skill_id,
-        skillFile: routeResult.skill_file || '',
-        startedAt,
-        usedLocalFallback,
-      },
+    // Mutate ctx.state in place so host-held object references remain linked
+    if (!ctx.state || typeof ctx.state !== 'object') {
+      ctx.state = {};
+    }
+    ctx.state.vibesop = {
+      skillId: routeResult.skill_id,
+      skillFile: routeResult.skill_file || '',
+      routeLatencyMs,
+      usedLocalFallback,
     };
     if (typeof ctx.report === 'function') {
       ctx.report('vibesop_routed', Buffer.byteLength(injectionBlock, 'utf8'));
@@ -257,7 +299,7 @@ export async function onResponse(reply, ctx) {
 
   const meta = ctx?.state?.vibesop;
   if (!meta || !meta.skillId || meta.usedLocalFallback) return;
-  if (Date.now() < daemonDownUntil) return;
+  if (isBackedOff(opts.daemonUrl)) return;
 
   const protocol = String(ctx?.protocol || 'chat').toLowerCase();
   const skillAdopted =
@@ -265,7 +307,7 @@ export async function onResponse(reply, ctx) {
     detectSkillAdoption(reply, protocol, meta.skillId, meta.skillFile);
 
   try {
-    await fetch(`${opts.daemonUrl}/v1/observe`, {
+    const resp = await fetch(`${opts.daemonUrl}/v1/observe`, {
       method: 'POST',
       headers: buildAuthHeaders(opts),
       body: JSON.stringify({
@@ -275,11 +317,15 @@ export async function onResponse(reply, ctx) {
         kind: ctx?.kind === 'subagent' ? 'subagent' : '',
         success: ctx?.success !== false,
         skill_adopted: skillAdopted,
-        latency_ms: Math.max(0, Date.now() - Number(meta.startedAt || Date.now())),
+        latency_ms: Number(meta.routeLatencyMs || 0),
       }),
+      redirect: 'error',
       signal: AbortSignal.timeout(Math.min(opts.timeoutMs, 2000)),
     });
+    if (!resp.ok && (resp.status >= 500 || resp.status === 401 || resp.status === 403)) {
+      armBackoff(opts.daemonUrl, opts.backoffMs);
+    }
   } catch {
-    // Best-effort fire-and-forget telemetry; never propagate errors.
+    armBackoff(opts.daemonUrl, opts.backoffMs);
   }
 }

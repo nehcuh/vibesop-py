@@ -1,14 +1,18 @@
 /**
  * Magpie Plugin Tools (`main` entry) — exposed by Magpie at `/mcp/magpie/tools`
- * to every connected agent (Claude Code, Codex, Cursor, Kimi, Pi, Gemini CLI...).
+ * as `vibesop_route_skill`, `vibesop_audit_skill`, and `vibesop_verify_delivery`.
  *
- * Uses plain JSON Schema objects (supported natively by Magpie's plugin-tools
- * host with zero external npm dependencies).
+ * Security notes:
+ * - Magpie's `serveMCP` already guards `/mcp/magpie/tools` against web pages and
+ *   unauthenticated remote callers; in addition, `tools.mjs` enforces loopback-only
+ *   daemon URLs with `redirect: 'error'`, respects optional `ctx.origin` trust
+ *   gates when supplied by the host, and clamps input parameters to companion schema.
  */
 
 import { isLoopbackUrl } from './vibesop.hooks.mjs';
 
 const DEFAULT_DAEMON_URL = 'http://127.0.0.1:3489';
+const MAX_QUERY_CHARS = 16000;
 
 function getDaemonConfig() {
   const rawUrl = (process.env.VIBE_SERVE_URL || DEFAULT_DAEMON_URL).trim().replace(/\/+$/, '');
@@ -20,12 +24,29 @@ function getDaemonConfig() {
   return { url: rawUrl, headers };
 }
 
-async function postDaemon(path, payload, abortSignal) {
+function assertToolCallerTrusted(ctx) {
+  // When Magpie provides a host-derived origin, refuse untrusted/remote callers
+  // unless VIBE_MCP_ALLOW_REMOTE=1 is explicitly enabled.
+  if (
+    ctx &&
+    typeof ctx.origin === 'string' &&
+    ctx.origin &&
+    ctx.origin !== 'local' &&
+    ctx.origin !== 'magpie-key' &&
+    process.env.VIBE_MCP_ALLOW_REMOTE !== '1'
+  ) {
+    throw new Error(`Refusing VibeSOP MCP tool call from untrusted origin: ${ctx.origin}`);
+  }
+}
+
+async function postDaemon(path, payload, ctx) {
+  assertToolCallerTrusted(ctx);
   const { url, headers } = getDaemonConfig();
   if (!isLoopbackUrl(url)) {
     throw new Error(`Refusing non-loopback VibeSOP daemon URL: ${url}`);
   }
   const timeoutSignal = AbortSignal.timeout(10000);
+  const abortSignal = ctx?.abort;
   const signal =
     abortSignal && typeof AbortSignal.any === 'function'
       ? AbortSignal.any([abortSignal, timeoutSignal])
@@ -35,6 +56,7 @@ async function postDaemon(path, payload, abortSignal) {
     method: 'POST',
     headers,
     body: JSON.stringify(payload),
+    redirect: 'error',
     signal,
   });
   const text = await resp.text();
@@ -76,16 +98,17 @@ export function createVibeSOPTools() {
         },
       },
       async execute(args, ctx) {
+        const clampedBytes = Math.max(256, Math.min(12000, Number(args.max_bytes) || 3200));
         return postDaemon(
           '/v1/route',
           {
-            query: args.query,
+            query: String(args.query || '').slice(0, MAX_QUERY_CHARS),
             cwd: args.cwd || ctx?.directory || null,
             agent: ctx?.agent || '',
             kind: args.kind || '',
-            max_bytes: args.max_bytes || 3200,
+            max_bytes: clampedBytes,
           },
-          ctx?.abort,
+          ctx,
         );
       },
     },
@@ -122,7 +145,7 @@ export function createVibeSOPTools() {
             content: args.content || null,
             cwd: args.cwd || ctx?.directory || null,
           },
-          ctx?.abort,
+          ctx,
         );
       },
     },
@@ -157,7 +180,7 @@ export function createVibeSOPTools() {
             plan_id: args.plan_id || null,
             cwd: args.cwd || ctx?.directory || null,
           },
-          ctx?.abort,
+          ctx,
         );
       },
     },

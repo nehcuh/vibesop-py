@@ -85,10 +85,11 @@
     <div class="card">
       <div class="row">
         <input id="daemon-url" type="text" value="http://127.0.0.1:3489" aria-label="VibeSOP Daemon URL" />
+        <input id="daemon-token" type="password" placeholder="可选 Bearer Token" aria-label="Optional Bearer Token" />
         <button id="btn-refresh" type="button">测试连接 / 刷新统计</button>
       </div>
       <div class="note">
-        本机伴侣服务启动命令：<code>vibe serve --port 3489</code>（若未启动，插件将自动退避并在离线时走内置快速路径，绝不阻塞请求）。
+        在 Magpie 窗口内通过 <code>magpie.page.service</code> 桥接至本机 <code>vibe serve --port 3489</code>（若启用了 <code>--token</code>，可在上方填写 Bearer Token）。
       </div>
     </div>
 

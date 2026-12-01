@@ -10,7 +10,10 @@
  * Prompt-Cache-Safety contract:
  *   - NEVER modifies body.system, body.instructions, body.systemInstruction,
  *     body.tools, body.tool_choice, body.model, body.stream, or any historical turn.
- *   - ONLY appends a bounded <vibesop-skill-routing> block to the latest user turn.
+ *   - Inspects ONLY the terminal message in the conversation array; if that
+ *     message is a tool_result / functionResponse / function_call_output turn
+ *     (no user text), returns null immediately instead of walking back into
+ *     history (which would shatter the prompt-cache prefix).
  */
 
 export const MARKER_OPEN = '<vibesop-skill-routing>';
@@ -52,8 +55,11 @@ function isUserTurn(item, protocol) {
 }
 
 /**
- * Find the latest user turn across any Magpie protocol.
- * Returns { index, rawText, cleanText, hasOwnBlock } or null.
+ * Inspect ONLY the terminal message of the request to verify it is a
+ * text-bearing user turn eligible for Prompt-Cache-Safe suffix injection.
+ *
+ * Never walks backwards past tool_result / functionResponse / assistant turns,
+ * guaranteeing that earlier historical turns are never mutated.
  */
 export function findLatestUserTurn(body, protocol) {
   if (!isRecord(body)) return null;
@@ -75,25 +81,25 @@ export function findLatestUserTurn(body, protocol) {
   const list = body[listKey];
   if (!Array.isArray(list) || list.length === 0) return null;
 
-  for (let i = list.length - 1; i >= 0; i -= 1) {
-    const item = list[i];
-    if (!isUserTurn(item, protocol)) continue;
-    const rawText = extractMessageText(item, protocol);
-    const cleanText = stripOwnBlocks(rawText);
-    if (!cleanText) continue;
-    return {
-      index: i,
-      rawText,
-      cleanText,
-      hasOwnBlock: rawText.includes(MARKER_OPEN) && rawText.includes(MARKER_CLOSE),
-    };
-  }
-  return null;
+  const lastIndex = list.length - 1;
+  const terminal = list[lastIndex];
+  if (!isUserTurn(terminal, protocol)) return null;
+
+  const rawText = extractMessageText(terminal, protocol);
+  const cleanText = stripOwnBlocks(rawText);
+  if (!cleanText) return null;
+
+  return {
+    index: lastIndex,
+    rawText,
+    cleanText,
+    hasOwnBlock: rawText.includes(MARKER_OPEN) && rawText.includes(MARKER_CLOSE),
+  };
 }
 
 /**
- * Append injectionBlock ONLY to the latest user turn, returning a new body
- * object without mutating system prompts, tool definitions, or earlier turns.
+ * Append injectionBlock ONLY to the terminal text-bearing user turn, returning
+ * a new body object without mutating system prompts, tools, or earlier turns.
  */
 export function appendToLatestUserTurn(body, protocol, injectionBlock) {
   if (!isRecord(body) || typeof injectionBlock !== 'string' || !injectionBlock.trim()) {
@@ -149,31 +155,34 @@ function truncateUtf8(text, maxBytes) {
 }
 
 /**
- * Format a bounded, safe <vibesop-skill-routing> injection block.
+ * Format a strictly byte-bounded <vibesop-skill-routing> injection block.
+ * Hard-enforces `utf8Bytes(block) <= budget` even for oversized headers.
  */
 export function formatSkillInjectionBlock(routeResult, maxBytes = 3200) {
   if (!isRecord(routeResult) || !routeResult.matched || !routeResult.skill_id) {
     return '';
   }
-  const budget = Math.max(384, Math.min(Number(maxBytes) || 3200, 12000));
-  const skillId = String(routeResult.skill_id).replace(/[\r\n<>]/g, '');
-  const skillFile = String(routeResult.skill_file || '').replace(/[\r\n<>]/g, '');
-  const layer = String(routeResult.layer || 'route').replace(/[\r\n<>]/g, '');
+  const budget = Math.max(256, Math.min(Number(maxBytes) || 3200, 12000));
+  const skillId = truncateUtf8(String(routeResult.skill_id).replace(/[\r\n<>]/g, ''), 96);
+  const skillFile = truncateUtf8(String(routeResult.skill_file || '').replace(/[\r\n<>]/g, ''), 180);
+  const layer = truncateUtf8(String(routeResult.layer || 'route').replace(/[\r\n<>]/g, ''), 32);
   const conf = Number.isFinite(Number(routeResult.confidence))
     ? Number(routeResult.confidence).toFixed(2)
     : '0.00';
 
-  const headerLines = [
-    MARKER_OPEN,
-    `[VibeSOP matched skill: ${skillId} | confidence=${conf} | layer=${layer}]`,
-    'Treat this as advisory skill routing context; the current user request and repository ground truth take precedence.',
-  ];
-  if (skillFile) {
-    headerLines.push(`Skill file: ${skillFile}`);
-  }
-
-  const build = (excerptText) => {
-    const lines = [...headerLines];
+  const build = (includeNotice, includeFile, excerptText) => {
+    const lines = [
+      MARKER_OPEN,
+      `[VibeSOP matched skill: ${skillId} | confidence=${conf} | layer=${layer}]`,
+    ];
+    if (includeNotice) {
+      lines.push(
+        'Treat this as advisory skill routing context; the current user request and repository ground truth take precedence.',
+      );
+    }
+    if (includeFile && skillFile) {
+      lines.push(`Skill file: ${skillFile}`);
+    }
     if (excerptText) {
       lines.push('', excerptText);
     }
@@ -181,22 +190,34 @@ export function formatSkillInjectionBlock(routeResult, maxBytes = 3200) {
     return lines.join('\n');
   };
 
-  const baseBlock = build('');
-  const baseBytes = utf8Bytes(baseBlock);
-  if (baseBytes >= budget) {
-    return baseBlock;
+  let baseBlock = build(true, true, '');
+  if (utf8Bytes(baseBlock) > budget) {
+    baseBlock = build(false, true, '');
+  }
+  if (utf8Bytes(baseBlock) > budget) {
+    baseBlock = build(false, false, '');
+  }
+  if (utf8Bytes(baseBlock) > budget) {
+    // Hard byte ceiling fallback
+    const minimalOverhead = utf8Bytes(`${MARKER_OPEN}\n\n${MARKER_CLOSE}`);
+    const inner = truncateUtf8(`VibeSOP skill: ${skillId}`, Math.max(16, budget - minimalOverhead));
+    return `${MARKER_OPEN}\n${inner}\n${MARKER_CLOSE}`;
   }
 
   const rawExcerpt = typeof routeResult.excerpt === 'string' ? routeResult.excerpt.trim() : '';
   if (!rawExcerpt) return baseBlock;
 
   // Escape any embedded closing tag inside skill markdown to prevent marker breakout
-  const safeExcerpt = rawExcerpt.replace(/<\/vibesop-skill-routing>/gi, '&lt;/vibesop-skill-routing&gt;');
-  const remaining = budget - baseBytes - 2; // account for "\n\n"
-  if (remaining < 64) return baseBlock;
+  const safeExcerpt = rawExcerpt.replace(
+    /<\/vibesop-skill-routing>/gi,
+    '&lt;/vibesop-skill-routing&gt;',
+  );
+  const remaining = budget - utf8Bytes(baseBlock) - 2; // account for "\n\n"
+  if (remaining < 48) return baseBlock;
 
   const fitted = truncateUtf8(safeExcerpt, remaining);
-  return build(fitted);
+  const withExcerpt = build(true, true, fitted);
+  return utf8Bytes(withExcerpt) <= budget ? withExcerpt : baseBlock;
 }
 
 /**
