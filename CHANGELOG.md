@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [8.9.0] — 2026-12-01
+
+Minor over 8.8.0: comprehensive architecture entropy governance, cross-process
+routing cache & circuit breaker hardening, unified embedding backend and
+binary vector store, formal ADR-007 heavy-orchestration archival boundary, and
+machine-enforced architecture invariants. Backward compatible across 8.x with
+one-version deprecation aliases scheduled for removal in 9.0.
+
+### Added
+
+- **Multi-tier cross-process `TriageCache` (SCHEMA_VERSION 5)**:
+  - **L1 exact cache**: canonical NFKC/punctuation/secret-redacted normalization (`normalize_query`) with XML wrapper stripping and multi-turn standalone query recovery for self-contained turns.
+  - **L2a privacy-preserving lexical similarity**: per-project `0o600` salted HMAC-SHA256 token fingerprints (`.vibe/triage_cache.salt`, zero raw query/token text on disk), Jaccard threshold `0.80` (`>= 3` overlapping tokens), `candidates_hash` & negation polarity gates.
+  - **L2b optional embedding semantic cache**: fail-open cosine similarity layer (`.vibe/triage_embeddings.npz`, default threshold `0.88`, minimum 3 non-redacted tokens, negation/`candidates_hash`/TTL/`index_similar` gated) enabling cross-language and paraphrase hits with zero overhead when `[semantic]` is not installed.
+  - **Observable telemetry**: `TriageCacheStats` (`exact_hits`, `similar_hits`, `semantic_hits`, `negative_hits`, `stale_hits`, `misses`, `hit_rate`), honoring `RoutingConfig.use_cache`.
+- **Canonical binary vector store & unified embedding backend**:
+  - `vibesop.core.vector_store.LocalVectorStore`: thread-safe, cross-process locked (`<target>.lock`), per-PID atomic `.npz` vector store with `(mtime_ns, size)` stat caching, dimension validation, `model_id` invalidation, and fail-open IO.
+  - `vibesop.core.embedding_loader`: unified offline-first single-flight process singletons across FastEmbed ONNX (`get_cached_fastembed_model`) and `SentenceTransformer` (`get_cached_sentence_transformer`, alias-deduplicated), plus unified fail-open `encode_texts()`.
+- **Cross-process `TriageCircuitBreaker` persistence**: persists open/half-open state to `.vibe/triage_breaker.json` (`.json.lock` + `atomic_writer`) with single-probe `HALF_OPEN` lease and read-only `is_open()`.
+- **Canonical Implementations Guide & 48 CI architecture guardrails**: added `docs/architecture/canonical-implementations.md` (referenced from `AGENTS.md` and `CLAUDE.md`), ADR-006, ADR-007, and `tests/architecture/test_architecture_invariants.py`.
+- **Disambiguated symbols & clean exception naming**: `VibePermissionError` (no longer shadows Python built-in `PermissionError` in `__all__`), `QuerySkillRecommender` / `ProjectSkillRecommender`, and `FeaturePhaseChainGenerator` (leaving `core/orchestration/prompt_chain_generator.py:PromptChainGenerator` as the sole `PromptChainGenerator`).
+
+### Changed
+
+- **Sub-agent adaptation contract (`LightweightRouter`)**: defaults to fast single-task `router.route()` unless `orchestrate=True` or `plan_annotator` is explicitly provided, preventing false `"Execution plan blocked"` errors for sub-agents.
+- **Unified routing internals**: consolidated explicit skill parsing (`core/routing/explicit_layer.py`), decomposition recall (`bm25_recall`), candidate search text projection (`candidate_search_text`), dense cosine similarity (`cosine_similarity_vectors`), CJK/multilingual bigram tokenization (`tokenize_cjk_bigrams`), orchestration role-to-skill mapping (`ROLE_DEFAULT_SKILLS`), LLM JSON extraction (`extract_first_json_object`), and `UnifiedRouter.resolve_llm()` + full `routing_config.setter` propagation.
+- **Removed dead configuration knobs**: dropped unconsumed `RoutingConfig.default_strategy` and `RoutingConfig.degradation_fallback_always_ask` (`TolerantConfig` continues loading legacy config files seamlessly).
+- **CLI JSON stdout purity**: status/warning messages in `vibe route --json --minimal` and `get_llm_for_understanding()` no longer pollute `stdout`.
+
+### Fixed
+
+- Fixed 21 logic, caching, security, and concurrency bugs across the routing and discovery stack, including: `.vibe/.vibe/cache` double-prefix path bug, dead `CacheManager` hot-path wiring, `KeywordMatcher` unbounded/unkeyed cache, `TFIDFMatcher` small-pool (`N=2..7`) IDF anchor wipeout, `integrations/skill_recommender.py` keyword-domain misalignment, `[RECOMMENDED]`/`[DISCOVER]` pollution in `MultiIntentDetector`, `PARALLEL_KEYWORDS` misclassifying `"after"`/`"之后"`, `CandidateManager` sandbox `PermissionError` & external skill audit bypasses (symlink/ancestor/`enable_external=False`), `orchestration_mixin.py` circular import, and `EmbeddingCache` shared `.npz.tmp` write race.
+
+### Deprecated (scheduled for removal/relocation in 9.0)
+
+- **ADR-007 Tier 3 heavy orchestration modules** (`workflow_engine`, `tournament`, `reorchestrator`, `collaboration_protocol`, `agent_squad_composer`, `agent_capability`, `role_templates`, `parallel_scheduler`, `commands`, `verifier`, `core/prompt_chain/`): emit `DeprecationWarning` and are frozen against new callers in `hooks/`, `adapters/`, `core/routing/`, and `cli/`.
+- Backward-compatibility aliases retained through 8.x with `DeprecationWarning`: `vibesop.core.routing.CacheManager`, `vibesop.core.matching.tokenizers.CachedTokenizer`, `vibesop.core.exceptions.PermissionError`, `vibesop.core.prompt_chain.PromptChainGenerator`, and `DegradationManager.always_ask_on_fallback`.
+
 ## [8.8.0] — 2026-11-03
 
 Minor over 8.7.1: verification judgments flip to default-deny — step outputs

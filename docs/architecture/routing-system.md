@@ -1,6 +1,6 @@
 # Routing System Architecture
 
-> **Version**: 8.8.0
+> **Version**: 8.9.0
 > **Last Updated**: 2026-11-30
 >
 > 对外「技能路由是什么、实验说明了什么」见 **[技能路由对外叙事](../skill-routing-explained.md)**。  

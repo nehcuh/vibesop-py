@@ -2,7 +2,7 @@
 
 **Date**: 2026-11-30
 **Status**: implemented (on `refactor/arch-entropy-governance`)
-**Version**: 8.8.0
+**Version**: 8.9.0
 
 ## Context
 

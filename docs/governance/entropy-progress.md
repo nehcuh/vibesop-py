@@ -1,6 +1,6 @@
 # 架构熵治理进度日志
 
-> **Version**: 8.8.0
+> **Version**: 8.9.0
 > **Branch**: `refactor/arch-entropy-governance`
 > **Started**: 2026-11-30
 

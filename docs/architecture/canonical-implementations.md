@@ -1,6 +1,6 @@
 # Canonical Implementations Guide（「做什么用哪个」权威实现表）
 
-> **Version**: 8.8.0
+> **Version**: 8.9.0
 > **Last Updated**: 2026-11-30
 > **Authority**: Single source of truth for contributors and AI Agents working on VibeSOP.
 > **Enforcement**: Every row below is machine-verified by [`tests/architecture/test_architecture_invariants.py`](../../tests/architecture/test_architecture_invariants.py).

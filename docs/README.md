@@ -1,6 +1,6 @@
 # VibeSOP Documentation
 
-> **Version**: 8.8.0
+> **Version**: 8.9.0
 > **Repository**: https://github.com/nehcuh/vibesop-py
 
 ---
