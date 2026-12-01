@@ -386,7 +386,6 @@ routing:
   degradation_auto_threshold: 0.6
   degradation_suggest_threshold: 0.4
   degradation_degrade_threshold: 0.2
-  degradation_fallback_always_ask: true  # Ask user before fallback
 ```
 
 Explicit user-specified skills (Layer 0 EXPLICIT, Layer 7 CUSTOM) bypass degradation.

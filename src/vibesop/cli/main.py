@@ -795,10 +795,6 @@ def route(
         )
     if no_session:
         router.routing_config = router.routing_config.model_copy(update={"session_aware": False})
-    if strategy is not None:
-        router.routing_config = router.routing_config.model_copy(
-            update={"default_strategy": strategy}
-        )
 
     # Enable routing trace if --trace flag is set
     if trace:
@@ -1244,26 +1240,13 @@ def orchestrate(
     from pathlib import Path
 
     from vibesop.core.matching import RoutingContext
-    from vibesop.core.routing import RoutingConfig, UnifiedRouter
+    from vibesop.core.routing import UnifiedRouter
 
-    routing_kwargs: dict[str, Any] = {}
-    if strategy is not None:
-        routing_kwargs["default_strategy"] = strategy
-
-    if routing_kwargs:
-        config = RoutingConfig(**routing_kwargs)
-        router = UnifiedRouter(
-            project_root=Path.cwd(),
-            config=config,
-            llm_factory=_build_llm_factory(),
-            prompt_builder=_build_prompt_builder(),
-        )
-    else:
-        router = UnifiedRouter(
-            project_root=Path.cwd(),
-            llm_factory=_build_llm_factory(),
-            prompt_builder=_build_prompt_builder(),
-        )
+    router = UnifiedRouter(
+        project_root=Path.cwd(),
+        llm_factory=_build_llm_factory(),
+        prompt_builder=_build_prompt_builder(),
+    )
 
     from vibesop.agent.runtime.skill_injector import SkillInjector
 

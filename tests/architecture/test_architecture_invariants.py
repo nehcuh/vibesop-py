@@ -1032,3 +1032,14 @@ class TestExceptionsAndPublicExportsInvariants:
         assert not unresolved, (
             f"canonical-implementations.md lists unresolved vibesop symbols: {unresolved}"
         )
+
+    def test_dead_routing_config_knobs_removed_but_legacy_configs_tolerated(self) -> None:
+        from vibesop.core.config.manager import RoutingConfig
+
+        assert "default_strategy" not in RoutingConfig.model_fields
+        assert "degradation_fallback_always_ask" not in RoutingConfig.model_fields
+        # Legacy TOML/YAML configs passing removed keys must still parse via TolerantConfig
+        legacy = RoutingConfig.model_validate(
+            {"default_strategy": "parallel", "degradation_fallback_always_ask": False}
+        )
+        assert legacy.degradation_enabled is True

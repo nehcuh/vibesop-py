@@ -29,7 +29,6 @@ class DegradationManager:
         self._auto_threshold = getattr(config, "degradation_auto_threshold", 0.6)
         self._suggest_threshold = getattr(config, "degradation_suggest_threshold", 0.4)
         self._degrade_threshold = getattr(config, "degradation_degrade_threshold", 0.2)
-        self._always_ask = getattr(config, "degradation_fallback_always_ask", True)
 
     def evaluate(self, primary: SkillRoute | None) -> tuple[DegradationLevel, SkillRoute | None]:
         """Evaluate a routing match and return (level, route).
@@ -66,4 +65,5 @@ class DegradationManager:
 
     @property
     def always_ask_on_fallback(self) -> bool:
-        return self._always_ask
+        """Deprecated constant property (scheduled for removal in 9.0)."""
+        return True

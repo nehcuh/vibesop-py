@@ -148,14 +148,12 @@ max_candidates = 3
 use_cache = true
 keyword_match_max_chars = 15
 session_aware = true
-default_strategy = "auto"  # auto | sequential | parallel | hybrid
 
 # Degradation: confidence-gated layered fallback
 degradation_enabled = true
 degradation_auto_threshold = 0.6
 degradation_suggest_threshold = 0.4
 degradation_degrade_threshold = 0.2
-degradation_fallback_always_ask = true
 
 # Security configuration
 [security]
@@ -327,10 +325,6 @@ keyword_match_max_chars = 15
 # Disable for lower overhead or privacy concerns
 session_aware = true
 
-# Default orchestration strategy for multi-intent queries
-#   "auto" | "sequential" | "parallel" | "hybrid"
-default_strategy = "auto"
-
 # ── Confidence-Gated Degradation (v5.2.0) ──
 # Avoids binary match/no-match. Instead:
 #   >= 0.6 → AUTO (auto-select)
@@ -341,7 +335,6 @@ degradation_enabled = true
 degradation_auto_threshold = 0.6
 degradation_suggest_threshold = 0.4
 degradation_degrade_threshold = 0.2
-degradation_fallback_always_ask = true
 
 # Routing transparency: show full decision tree
 #   "full" | "compact"

@@ -440,10 +440,6 @@ class RoutingConfig(TolerantConfig):
         default="transparent",
         description="Behavior when no skill matches: transparent (explain + suggest), silent (quiet fallback), disabled (show 'no match')",
     )
-    default_strategy: Literal["auto", "sequential", "parallel", "hybrid"] = Field(
-        default="auto",
-        description="Default execution strategy for multi-skill orchestration: auto, sequential, parallel, hybrid",
-    )
     degradation_enabled: bool = Field(
         default=True,
         description="Enable confidence-gated layered degradation instead of binary fallback",
@@ -465,10 +461,6 @@ class RoutingConfig(TolerantConfig):
         ge=0.0,
         le=1.0,
         description="Confidence threshold for degrade mode (>= this but < suggest = degrade, below = fallback)",
-    )
-    degradation_fallback_always_ask: bool = Field(
-        default=True,
-        description="When in fallback mode, ask user before proceeding with raw LLM",
     )
     transparency: Literal["full", "compact"] = Field(
         default="full",
