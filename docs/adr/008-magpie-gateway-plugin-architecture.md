@@ -21,8 +21,8 @@
 采用 **“双引擎、Prompt-Cache-Safe、默认本地回环”** 架构：
 
 ### 1. Magpie 本地网关 LLM Provider（`vibesop.llm.magpie`）
-- 在 `vibesop.llm.factory` 中注册 `"magpie"` 提供商，通过 `discover_magpie_base_url` 自动发现本地 Magpie 网关（默认 `http://127.0.0.1:24242` 或 `~/.config/magpie/gateway.port`），使用 `Authorization: Bearer magpie-vibesop` 复用用户已在 Magpie 中配置的任意 LLM 凭证执行 AI Triage。
-- 严格执行回环地址守卫（仅允许 `127.0.0.1` / `localhost` / `::1`），防止环境变量注入引发 SSRF。
+- 在 `vibesop.llm.factory` 中注册 `"magpie"` 提供商，通过 `discover_magpie_base_url` 自动发现本地 Magpie 网关（默认端口 `3425`，优先读取 `~/.config/magpie/settings.json` 中的 `port` 字段或 `VIBE_MAGPIE_URL`），使用 `Authorization: Bearer magpie-vibesop` 复用用户已在 Magpie 中配置的任意 LLM 凭证执行 AI Triage。
+- 默认严格执行回环地址守卫（仅允许 `127.0.0.1` / `localhost` / `::1`），防止环境变量注入引发 SSRF；仅在用户显式设置 `VIBE_MAGPIE_ALLOW_REMOTE=1` 时放行远端 HTTP(S) URL。
 
 ### 2. 本地伴生推理与验证服务（`vibe serve` / `vibesop.gateway.server`）
 - 新增 `vibe serve` CLI 子命令与 `vibesop.gateway.server.create_app()`（默认绑定 `127.0.0.1:3489`），对外提供 6 个最小闭环端点：
@@ -33,7 +33,7 @@
   - `POST /v1/verify-delivery`（复用规范 `PlanTracker` + `is_verified_success` / `is_acceptance_failure`）
   - `GET /v1/stats`
 - 安全护栏：
-  - 默认禁止非回环绑定（除非显式 `--allow-remote` 且配置 `--auth-token`）；
+  - 默认禁止非回环绑定（除非显式 `--allow-remote` 且通过 `--token` 或 `VIBE_SERVE_TOKEN` 配置鉴权令牌）；
   - Host 头 DNS Rebinding 拦截（拒绝非回环或空 `Host` 头返回 403）；
   - 可选 UTF-8 `hmac.compare_digest` Bearer 鉴权；
   - `allowed_roots` 路径边界在 `cwd` 省略或空白时同样强制生效；
@@ -45,8 +45,8 @@
   - **Prompt-Cache-Safe 契约**：永不修改 `system`、`tools`、`tool_choice`、`model`、`stream` 或任何历史轮次；仅在请求末尾为含文本的终端用户轮次时，向末尾追加 `<vibesop-skill-routing>` 块；遇到 `tool_result` / `functionResponse` / `function_call_output` 续传轮次一律跳过；
   - 严格限制信任边界：默认仅对 `ctx.origin ∈ {"local", "magpie-key"}` 生效；对非回环 URL 与 HTTP 重定向（`redirect: "error"`）拒绝请求；对守护进程异常自动退避（backoff）。
 - **纯 JS 零 Python 本地快速路径（`local-engine.mjs`）**：
-  - 当 `vibe serve` 未启动或处于退避窗口时自动接管，零第三方依赖（<1ms/query）；
-  - 具备有界目录发现（`MAX_DEPTH=3`、`MAX_SKILLS=250`、`MAX_SKILL_FILE_BYTES=128KiB`）、`realpathSync` 根目录约束 + `O_NOFOLLOW` 叶子读取、保留 `builtin/` 命名空间防抢占、对齐 `SkillSecurityAuditor` CRITICAL/HIGH 类的离线静态安全阻断（fail-closed）、对齐 `intent_constraints.py` 的否定/引用/第三方陈述前置截断守卫、显式歧义 fail-closed 阻断，以及绑定目录时间戳的 L1 规范化查询缓存。
+  - 当 `vibe serve` 未启动或处于退避窗口时自动接管，零第三方依赖（冷/热查询均 `<10ms`）；
+  - 具备有界目录发现（`MAX_DEPTH=3`、`MAX_SKILLS=250`、`MAX_SKILL_FILE_BYTES=128KiB`）、`realpathSync` 根目录约束 + `O_NOFOLLOW` 叶子读取、保留 `builtin/` 命名空间防抢占、对齐 `SkillSecurityAuditor` CRITICAL/HIGH 类的离线静态安全阻断（fail-closed）、对齐 `intent_constraints.py` 的否定/引用/第三方陈述前置截断守卫、显式歧义 fail-closed 阻断，以及绑定目录构建世代（`catalog.builtAt`）+ 15s TTL 同步失效的 L1 规范化查询缓存。
 - **MCP Plugin Tools（`tools.mjs`）与沙箱 UI（`page/`）**：
   - 暴露 `vibesop_route_skill`、`vibesop_audit_skill`、`vibesop_verify_delivery` 三个工具；
   - 声明 `magpie.page.service: { port: 3489, option: "port" }`，通过 `window.magpie.service` 桥接调用伴生服务，兼容 Magpie iframe `connect-src 'none'` CSP 策略。

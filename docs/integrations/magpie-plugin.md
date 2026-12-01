@@ -12,7 +12,7 @@
 
 | 模式 | 所需组件 | 路由能力 | 适用场景 |
 |---|---|---|---|
-| **零 Python 快速模式（开箱即用）** | 仅需安装 `@vibesop/vibesop` Magpie 插件（Node.js `>=20.3.0`） | 纯 JS 引擎（`local-engine.mjs`）：Layer 1 显式点名 + Layer 2 中英双语 BM25/强触发器 + 离线 CRITICAL/HIGH 安全审计 + L1 缓存（`<1ms`） | 轻量环境、离线运行、不想常驻 Python 进程 |
+| **零 Python 快速模式（开箱即用）** | 仅需安装 `@vibesop/vibesop` Magpie 插件（Node.js `>=20.3.0`） | 纯 JS 引擎（`local-engine.mjs`）：Layer 1 显式点名 + Layer 2 中英双语 BM25/强触发器 + 离线 CRITICAL/HIGH 安全审计 + L1 缓存（`<10ms`） | 轻量环境、离线运行、不想常驻 Python 进程 |
 | **全量伴生模式（推荐）** | `@vibesop/vibesop` 插件 + 本地运行 `vibe serve` | 完整 `LightweightRouter`（L1/L2a/L2b 跨进程 `TriageCache` + 可选经 Magpie 网关的 AI Triage）+ 完整 `SkillSecurityAuditor` + `.vibe/` `PlanTracker` 交付验收 + 采纳率观测面板 | 生产日常研发、需要跨进程语义缓存与确定性交付验收 |
 
 当插件配置 `localFallback: true`（默认开启）时，如果 `vibe serve` 尚未启动或临时不可达，插件会自动退避并无缝降级到纯 JS 引擎，不会阻塞或报错中断智能体请求。
@@ -36,9 +36,10 @@ vibe serve
 
 # 如需限制允许访问的工作区根目录与开启 Bearer Token 鉴权
 export VIBE_SERVE_TOKEN="your-local-secret"
-vibe serve --host 127.0.0.1 --port 3489 --auth-token "$VIBE_SERVE_TOKEN" --allowed-root ~/Projects
+vibe serve --host 127.0.0.1 --port 3489 --token "$VIBE_SERVE_TOKEN" --allowed-root ~/Projects
 
-# 如需允许 AI Triage（自动复用本地 Magpie 网关作为 LLM Provider）
+# 如需允许 AI Triage（默认自动发现本地 Magpie 网关 127.0.0.1:3425 或 ~/.config/magpie/settings.json；
+# 如需覆盖为自定义远端网关，须显式设置 VIBE_MAGPIE_URL 与 VIBE_MAGPIE_ALLOW_REMOTE=1）
 vibe serve --allow-ai-triage
 ```
 

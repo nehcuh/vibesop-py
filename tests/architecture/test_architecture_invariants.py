@@ -1279,12 +1279,23 @@ class TestMagpieGatewayAndPluginInvariants:
             for sym in exports:
                 assert hasattr(mod, sym), f"{mod_name}.__all__ exports missing symbol {sym}"
 
+        from vibesop.llm.factory import detect_provider_from_env
         from vibesop.llm.magpie import discover_magpie_base_url
 
         # Non-loopback VIBE_MAGPIE_URL must be rejected without probing (SSRF protection)
         monkeypatch.setenv("VIBE_MAGPIE_URL", "http://169.254.169.254:80")
         monkeypatch.delenv("VIBE_MAGPIE_ALLOW_REMOTE", raising=False)
         assert discover_magpie_base_url() is None
+
+        # detect_provider_from_env() must remain pure env-var detection (never probe Magpie network)
+        def _forbid_probe(*_args: Any, **_kwargs: Any) -> str | None:
+            raise AssertionError(
+                "detect_provider_from_env must not invoke discover_magpie_base_url"
+            )
+
+        monkeypatch.setattr("vibesop.llm.magpie.discover_magpie_base_url", _forbid_probe)
+        monkeypatch.delenv("VIBE_MAGPIE_URL", raising=False)
+        detect_provider_from_env()
 
     def test_magpie_plugin_manifest_and_entry_files_valid(self) -> None:
         import json
@@ -1305,6 +1316,14 @@ class TestMagpieGatewayAndPluginInvariants:
         service = page.get("service") or {}
         assert service.get("port") == 3489
         assert service.get("option") == "port"
+
+        options = magpie.get("options") or {}
+        assert options.get("daemonUrl") == "http://127.0.0.1:3489"
+        assert options.get("maxBytes") == 3200
+        assert options.get("minConfidenceMain") == 0.72
+        assert options.get("minConfidenceSubagent") == 0.6
+        assert options.get("localFallback") is True
+        assert options.get("trustRemote") is False
 
         declared_files = set(manifest.get("files") or [])
         required_files = {
@@ -1327,3 +1346,7 @@ class TestMagpieGatewayAndPluginInvariants:
             "page/page.js",
         ):
             assert (plugin_dir / rel).is_file(), f"Missing plugin runtime file: {rel}"
+
+        tools_src = (plugin_dir / "tools.mjs").read_text(encoding="utf-8")
+        for tool_name in ("route_skill", "audit_skill", "verify_delivery"):
+            assert tool_name in tools_src, f"tools.mjs must expose {tool_name}"
