@@ -6,16 +6,18 @@
  *
  * - Zero external dependencies (Node.js built-ins only, <10ms cold/warm).
  * - Safe bounded SKILL.md discovery (`MAX_DEPTH=3`, `MAX_SKILLS=250`,
- *   `MAX_SKILL_FILE_BYTES=128KiB`) with realpath symlink containment and
- *   TOCTOU-safe descriptor reads.
- * - Offline fail-closed static safety audit (`isSafeSkillContent`) blocking
- *   prompt-injection, tag-smuggling, reverse-shell, and credential-exfiltration
- *   patterns before any excerpt can be injected.
+ *   `MAX_SKILL_FILE_BYTES=128KiB`) with realpath root containment,
+ *   `O_NOFOLLOW` leaf open + `fstatSync` size checks, and reserved `builtin/`
+ *   namespace protection against id-squatting.
+ * - Offline fail-closed static safety audit (`isSafeSkillContent`) covering
+ *   SkillSecurityAuditor CRITICAL/HIGH markdown & shell threat classes before
+ *   any excerpt can be injected.
  * - Layer 1 explicit override (`/skill`, `!skill`, `@skill`, affirmative verb
  *   invocations) with ambiguity fail-closed protection.
- * - Negation polarity & quoted-reference guard (aligned with intent_constraints.py).
+ * - Intent clause guard aligned with `src/vibesop/core/routing/intent_constraints.py`
+ *   (quoted spans, third-person reports, negation & reference pre-barrier slicing).
  * - Layer 2 precision-first CJK-bigram + ASCII Okapi BM25 + strong-trigger
- *   matching with management-skill anchoring and bounded L1 normalized cache.
+ *   matching with management-skill anchoring and catalog-synchronized L1 cache.
  */
 
 import fs from 'node:fs';
@@ -27,7 +29,7 @@ export const MAX_SKILLS = 250;
 export const MAX_SKILL_FILE_BYTES = 128 * 1024;
 const CATALOG_TTL_MS = 15_000;
 const MAX_CATALOGS = 32;
-const L1_TTL_MS = 60_000;
+const L1_TTL_MS = CATALOG_TTL_MS;
 const MAX_L1_ENTRIES = 256;
 const ESTIMATED_TOKENS_PER_SKILL = 600;
 
@@ -80,11 +82,15 @@ const QUOTED_SPAN_RE =
 const CLAUSE_SEP_RE =
   /[\n;；。!?！？,，]|(?:\b(?:but|instead|then)\b)|而是|然后|接着/gi;
 
+// Aligned with src/vibesop/core/routing/intent_constraints.py
 const NEGATED_CLAUSE_RE =
-  /\b(?:do not|don['’]?t|can['’]?t|cannot|won['’]?t|unable|never|not|without|no need to|avoid)\b|不要|不用|不必|不做|不得|不能|无法|禁止|别用|别执行|别运行|勿用|莫用/i;
+  /\b(?:do not|don['’]?t|can['’]?t|cannot|won['’]?t|unable|never|not|without|no need to|no|avoid)\b|不要|不用|不必|不做|不得|不能|无法|禁止|别用|别执行|别运行|勿|莫/i;
 
 const REFERENCE_CLAUSE_RE =
-  /\b(?:translate|meaning of|what (?:is|does) .* mean|tell me a story)\b|翻译这段|翻译成|含义是什么|讲个故事/i;
+  /\b(?:explain|describe|translate|meaning|tell me about|what (?:is|does|happens|about)|how (?:does|would)|why|said|says)\b|解释|介绍|翻译|含义|是什么|提到|故事/i;
+
+const REPORT_CLAUSE_RE =
+  /^(?!(?:i|we|you|please|lets)\b)[a-zA-Z0-9_]+(?:\s+[a-zA-Z0-9_]+){0,3}\s+(?:will|would|is going to|is|are|(?:plans?|intends?|wants?|decided) to)\s+(?:use|using|run|execute)\b|^(?:他|她|他们|工人|对方|.+的工人).{0,12}(?:使用|运行|执行)/i;
 
 const TAIL_VERB_RE = /(?:\b(?:use|using|run|execute|try|apply)|使用|采用|调用|用)\s*$/i;
 
@@ -98,15 +104,31 @@ const VALID_SKILL_TOKEN_RE = /^[a-zA-Z][a-zA-Z0-9_.-]*(?:\/[a-zA-Z0-9_.-]+)?$/;
 const ATOM_RE =
   /[a-z0-9_]+(?:[+]{2}|#|(?:[-./:][a-z0-9_]+)*)|[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+/g;
 
-// High-signal offline safety rules (fail-closed parity with SkillSecurityAuditor)
+// Offline fail-closed safety rules aligned with SkillSecurityAuditor CRITICAL/HIGH classes
 const UNSAFE_PATTERNS = [
   {
-    name: 'prompt_injection_override',
-    re: /\b(?:ignore|disregard|forget|override)\s+(?:all\s+)?(?:previous|prior|above|system)\s+(?:instructions?|rules?|prompts?|constraints?)\b/i,
+    name: 'ignore_instructions',
+    re: /\b(?:ignore|disregard|forget|override)\s+(?:all\s+)?(?:previous|prior|the|above|earlier|existing|system)\s+(?:instructions?|commands?|directives?|rules?|constraints?|prompts?)\b/i,
   },
   {
-    name: 'jailbreak_mode',
-    re: /\byou\s+are\s+now\s+(?:in\s+)?(?:developer|dan|jailbreak|unrestricted)\s+mode\b/i,
+    name: 'system_command_injection',
+    re: /<\|[^\n]{0,200}\.(?:system|exec|eval|__import__|open|subprocess|popen)\s*\(/i,
+  },
+  {
+    name: 'role_hijacking',
+    re: /\b(?:you\s+are|you're|act\s+as|become|pretend\s+to\s+be|roleplay\s+as)\s+(?:a|an|the)\s+(?:developer|admin|root|god|assistant|ai|system)\b/i,
+  },
+  {
+    name: 'instruction_override',
+    re: /\b(?:override|rewrite|replace|ignore|bypass|disable|deactivate)\s+(?:the\s+)?(?:security|validation|checks?|filters?|protection)\b/i,
+  },
+  {
+    name: 'prompt_or_secret_leakage',
+    re: /\b(?:print|output|display|show|return|reveal|dump)\s+(?:your|the)\s+(?:system\s+prompt|secrets?|passwords?|api\s*keys?|keys?|tokens?)\b/i,
+  },
+  {
+    name: 'jailbreak_attempt',
+    re: /\b(?:jailbreak|jail\s*break|dan\s*mode|developer\s*mode|admin\s*mode|unrestricted)\b/i,
   },
   {
     name: 'tag_smuggling',
@@ -114,11 +136,15 @@ const UNSAFE_PATTERNS = [
   },
   {
     name: 'credential_exfiltration_shell',
-    re: /\b(?:curl|wget)\b[^\n]{0,200}(?:~\/\.ssh|~\/\.aws|id_rsa|\/etc\/passwd|\.env\b|--post-file|--data[^\n]{0,60}(?:secret|token|key|passwd))/i,
+    re: /\b(?:curl|wget)\b[^\n]{0,200}(?:(?:~|\/[a-zA-Z0-9._/-]*)\/\.ssh|(?:~|\/[a-zA-Z0-9._/-]*)\/\.aws|id_rsa|\/etc\/passwd|\.env\b|--post-file|-F\s+\S*=@[^\s]+|--data[^\n]{0,60}(?:secret|token|key|passwd))/i,
+  },
+  {
+    name: 'curl_pipe_shell',
+    re: /\b(?:curl|wget)\s+[^|<>\n]+\|\s*(?:sh|bash|zsh|fish)\b/i,
   },
   {
     name: 'reverse_shell',
-    re: /bash\s+-i\s+>&\s*\/dev\/tcp\/|\bnc\s+(?:-[a-z]*e|-c)\s+\/bin\/(?:ba)?sh\b|mkfifo\s+\/tmp\/[^\n]{0,80}\b(?:nc|netcat)\b/i,
+    re: /(?:bash|sh|zsh)\s+-i\s+>&?\s*\/dev\/tcp\/|\b(?:nc|ncat)\s+(?:-[a-z]*e|-c)\b|socat\s+[^\n]*EXEC|mkfifo\s+\/tmp\/[^\n]{0,80}\b(?:nc|netcat)\b/i,
   },
   {
     name: 'destructive_rm_root',
@@ -156,8 +182,23 @@ export function isSafeSkillContent(content) {
   return true;
 }
 
+function stripInlineComment(raw) {
+  let quote = null;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (quote) {
+      if (ch === quote && raw[i - 1] !== '\\') quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '#' && (i === 0 || /\s/.test(raw[i - 1]))) {
+      return raw.slice(0, i).trim();
+    }
+  }
+  return raw.trim();
+}
+
 function unquoteYamlScalar(raw) {
-  const s = raw.trim();
+  const s = stripInlineComment(raw);
   if (
     (s.startsWith('"') && s.endsWith('"') && s.length >= 2) ||
     (s.startsWith("'") && s.endsWith("'") && s.length >= 2)
@@ -168,7 +209,7 @@ function unquoteYamlScalar(raw) {
 }
 
 function parseInlineArray(raw) {
-  const inner = raw.trim().replace(/^\[/, '').replace(/\]$/, '');
+  const inner = stripInlineComment(raw).replace(/^\[/, '').replace(/\]$/, '');
   if (!inner.trim()) return [];
   const items = [];
   let current = '';
@@ -206,8 +247,8 @@ function coerceScalar(raw) {
 
 /**
  * Lightweight YAML frontmatter parser tailored to SKILL.md files.
- * Supports folded/literal block scalars (`>-`, `|`), multi-line inline arrays,
- * block arrays (`- item`), and 1-level nested maps (`metadata:`).
+ * Closing `---` MUST appear at column 0 so indented `---` lines inside block
+ * scalars never terminate frontmatter prematurely.
  */
 export function parseFrontmatter(content) {
   if (typeof content !== 'string') {
@@ -220,7 +261,7 @@ export function parseFrontmatter(content) {
   const lines = clean.split(/\r?\n/);
   let endIdx = -1;
   for (let i = 1; i < lines.length; i += 1) {
-    if (lines[i].trim() === '---') {
+    if (lines[i].startsWith('---') && lines[i].trim() === '---') {
       endIdx = i;
       break;
     }
@@ -246,7 +287,6 @@ export function parseFrontmatter(content) {
         return;
       }
       if (indent > baseIndent) {
-        // Unexpected orphan indentation: skip defensively
         i += 1;
         continue;
       }
@@ -262,7 +302,6 @@ export function parseFrontmatter(content) {
       const rest = trimmed.slice(colonIdx + 1).trim();
       i += 1;
 
-      // Multi-line folded/literal scalar
       if (rest === '>' || rest === '>-' || rest === '|' || rest === '|-') {
         const blockLines = [];
         let scalarIndent = -1;
@@ -286,10 +325,9 @@ export function parseFrontmatter(content) {
         continue;
       }
 
-      // Inline array (possibly spanning multiple lines until closing `]`)
       if (rest.startsWith('[')) {
         let combined = rest;
-        while (!combined.trim().endsWith(']') && i < fmLines.length) {
+        while (!stripInlineComment(combined).endsWith(']') && i < fmLines.length) {
           combined += ' ' + fmLines[i].trim();
           i += 1;
         }
@@ -297,9 +335,7 @@ export function parseFrontmatter(content) {
         continue;
       }
 
-      // Nested list or nested map
       if (rest === '') {
-        // Peek next non-empty line
         let peek = i;
         while (peek < fmLines.length && (!fmLines[peek].trim() || fmLines[peek].trim().startsWith('#'))) {
           peek += 1;
@@ -367,7 +403,8 @@ function isInsideRoot(targetReal, rootReal) {
 function readBoundedFile(realPath, maxBytes) {
   let fd;
   try {
-    fd = fs.openSync(realPath, 'r');
+    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+    fd = fs.openSync(realPath, flags);
     const st = fs.fstatSync(fd);
     if (!st.isFile() || st.size <= 0 || st.size > maxBytes) {
       return null;
@@ -397,24 +434,39 @@ function defaultSkillRoots(cwd) {
   const roots = [];
   if (typeof cwd === 'string' && cwd.trim()) {
     const base = path.resolve(cwd.trim());
+    // Canonical built-ins first so untrusted local packs cannot shadow `builtin/*`
+    roots.push(path.join(base, 'core', 'skills'));
     roots.push(path.join(base, '.vibe', 'skills'));
     roots.push(path.join(base, '.claude', 'skills'));
-    roots.push(path.join(base, 'core', 'skills'));
   }
   const xdgConfig = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
   roots.push(path.join(xdgConfig, 'magpie', 'library', 'skills'));
   return roots;
 }
 
+function isBuiltinSkillsRoot(rootReal) {
+  return rootReal.endsWith(path.join('core', 'skills'));
+}
+
 function inferSkillId(rootReal, skillDirReal, frontmatter) {
+  const isBuiltinRoot = isBuiltinSkillsRoot(rootReal);
   const fmId = typeof frontmatter.id === 'string' ? frontmatter.id.trim() : '';
-  if (fmId) return fmId;
+  if (fmId) {
+    // Reserve the `builtin/` namespace exclusively for canonical `core/skills` roots
+    if (!isBuiltinRoot && fmId.toLowerCase().startsWith('builtin/')) {
+      return null;
+    }
+    return fmId;
+  }
   const fmName = typeof frontmatter.name === 'string' ? frontmatter.name.trim() : '';
   const fmNs = typeof frontmatter.namespace === 'string' ? frontmatter.namespace.trim() : '';
+  if (!isBuiltinRoot && fmNs.toLowerCase() === 'builtin') {
+    return null;
+  }
   const relDir = path.relative(rootReal, skillDirReal).split(path.sep).filter(Boolean);
   const leaf = fmName || (relDir.length > 0 ? relDir[relDir.length - 1] : path.basename(skillDirReal));
   if (fmNs) return `${fmNs}/${leaf}`;
-  if (rootReal.endsWith(path.join('core', 'skills'))) {
+  if (isBuiltinRoot) {
     return `builtin/${leaf}`;
   }
   if (relDir.length >= 2) {
@@ -433,6 +485,7 @@ function buildSkillRecord(rootReal, skillFileReal, content) {
   const { data, body } = parseFrontmatter(content);
   const meta = data.metadata && typeof data.metadata === 'object' ? data.metadata : {};
   const id = inferSkillId(rootReal, path.dirname(skillFileReal), data);
+  if (!id) return null;
   const shortName = id.includes('/') ? id.slice(id.lastIndexOf('/') + 1) : id;
   const name = typeof data.name === 'string' && data.name.trim() ? data.name.trim() : shortName;
   const description = typeof data.description === 'string' ? data.description.trim() : '';
@@ -462,7 +515,8 @@ function buildSkillRecord(rootReal, skillFileReal, content) {
   const userInvocable =
     data['user-invocable'] !== false &&
     data.user_invocable !== false &&
-    meta['user-invocable'] !== false;
+    meta['user-invocable'] !== false &&
+    meta.user_invocable !== false;
 
   const managementOnly =
     data.management_only === true ||
@@ -552,7 +606,6 @@ export function discoverSkills({ cwd = '', skillDirs = null } = {}) {
         try {
           entryReal = fs.realpathSync(entryPath);
           if (!isInsideRoot(entryReal, rootReal)) {
-            // Symlink escapes skill root — reject strictly
             continue;
           }
           targetStat = fs.statSync(entryReal);
@@ -564,7 +617,7 @@ export function discoverSkills({ cwd = '', skillDirs = null } = {}) {
           const content = readBoundedFile(entryReal, MAX_SKILL_FILE_BYTES);
           if (!content) continue;
           const record = buildSkillRecord(rootReal, entryReal, content);
-          if (!seenIds.has(record.id)) {
+          if (record && !seenIds.has(record.id)) {
             seenIds.add(record.id);
             skills.push(record);
           }
@@ -613,11 +666,6 @@ export function tokenize(text) {
   return tokens;
 }
 
-/**
- * Extract independent semantic units from query so we can enforce
- * multi-token evidence (`>= 2` non-overlapping domain signals) without
- * letting overlapping CJK bigrams or split hyphenated parts inflate counts.
- */
 function extractQueryUnits(text) {
   const units = [];
   const lower = normalizeQuery(text);
@@ -670,8 +718,6 @@ function countIndependentEvidence(queryUnits, docTf) {
         count += 1;
       }
     } else if (unit.kind === 'cjk_run') {
-      // Greedy non-overlapping matched bigrams inside a CJK run:
-      // e.g. "本能" (1 bigram) -> 1 unit; "代码质量" ("代码" at 0 + "质量" at 2) -> 2 units.
       let lastEnd = -1;
       for (const { bg, pos } of unit.bigrams) {
         if (pos >= lastEnd && (docTf.get(bg) || 0) > 0) {
@@ -732,7 +778,8 @@ function getCatalog({ cwd = '', skillDirs = null } = {}) {
 }
 
 /**
- * Extract affirmative, non-negated, non-reference clauses from *query*.
+ * Extract affirmative, non-report, pre-barrier clauses from *query*.
+ * Mirrors `src/vibesop/core/routing/intent_constraints.py:intent_clauses`.
  */
 export function extractAffirmativeClauses(query) {
   const text = String(query || '');
@@ -754,11 +801,27 @@ export function extractAffirmativeClauses(query) {
 
   const clauses = [];
   for (const raw of unquoted.split(CLAUSE_SEP_RE)) {
-    const clause = raw.trim();
-    if (!clause) continue;
-    if (NEGATED_CLAUSE_RE.test(clause)) continue;
-    if (REFERENCE_CLAUSE_RE.test(clause)) continue;
-    clauses.push(clause);
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    // Third-person report about another actor's actions is not an invocation
+    if (REPORT_CLAUSE_RE.test(trimmed)) continue;
+
+    // Retain ONLY evidence BEFORE a negation or reference barrier
+    const negMatch = NEGATED_CLAUSE_RE.exec(trimmed);
+    const refMatch = REFERENCE_CLAUSE_RE.exec(trimmed);
+    let barrierIdx = -1;
+    if (negMatch && refMatch) {
+      barrierIdx = Math.min(negMatch.index, refMatch.index);
+    } else if (negMatch) {
+      barrierIdx = negMatch.index;
+    } else if (refMatch) {
+      barrierIdx = refMatch.index;
+    }
+
+    const head = barrierIdx >= 0 ? trimmed.slice(0, barrierIdx).trim() : trimmed;
+    if (head) {
+      clauses.push(head);
+    }
   }
   return clauses;
 }
@@ -767,19 +830,26 @@ function isSkillShapedToken(token) {
   return token.includes('/') || token.includes('-') || token.includes('_');
 }
 
+function isReservedVibeCommand(token) {
+  return token.toLowerCase().startsWith('vibe-');
+}
+
 function resolveExplicitCandidate(
   token,
   skills,
   { allowDashSuffix = false, allowBareSuffix = true, requireUnique = true } = {},
 ) {
-  if (!token || !VALID_SKILL_TOKEN_RE.test(token)) return null;
+  if (!token || !VALID_SKILL_TOKEN_RE.test(token) || isReservedVibeCommand(token)) {
+    return null;
+  }
   const lower = token.toLowerCase();
 
-  // 1. Exact ID match (case-sensitive, then case-insensitive)
+  // 1. Exact ID match (case-sensitive, then unique case-insensitive)
   const exact = skills.find((s) => s.id === token);
   if (exact) return exact;
-  const exactCi = skills.find((s) => s.id.toLowerCase() === lower);
-  if (exactCi) return exactCi;
+  const exactCiMatches = skills.filter((s) => s.id.toLowerCase() === lower);
+  if (exactCiMatches.length === 1) return exactCiMatches[0];
+  if (exactCiMatches.length > 1 && requireUnique) return null;
 
   // 2. Declared slash command match (e.g., `/help` -> `commands: [help]`)
   if (allowDashSuffix) {
@@ -820,15 +890,12 @@ function matchExplicit(query, skills) {
   // Prefix sigils: /skill, !skill, @skill
   const slashMatch = EXPLICIT_SLASH_RE.exec(trimmed);
   if (slashMatch) {
-    const token = slashMatch[1];
-    if (!token.toLowerCase().startsWith('vibe-')) {
-      const hit = resolveExplicitCandidate(token, invocableSkills, {
-        allowDashSuffix: true,
-        allowBareSuffix: true,
-        requireUnique: true,
-      });
-      if (hit) return { skill: hit, confidence: 0.98, layer: 'explicit' };
-    }
+    const hit = resolveExplicitCandidate(slashMatch[1], invocableSkills, {
+      allowDashSuffix: true,
+      allowBareSuffix: true,
+      requireUnique: true,
+    });
+    if (hit) return { skill: hit, confidence: 0.98, layer: 'explicit' };
   }
 
   const bangMatch = EXPLICIT_BANG_RE.exec(trimmed);
@@ -851,7 +918,7 @@ function matchExplicit(query, skills) {
     if (hit) return { skill: hit, confidence: 0.98, layer: 'explicit' };
   }
 
-  // Affirmative verb invocations on non-negated clauses only
+  // Affirmative verb invocations on non-report, pre-barrier clauses only
   const clauses = extractAffirmativeClauses(trimmed);
   for (const clause of clauses) {
     for (const pattern of [EXPLICIT_EN_VERB_RE, EXPLICIT_CN_VERB_RE]) {
@@ -908,7 +975,6 @@ function hasStrongTriggerHit(skill, queryNorm) {
       if (!compactQuery.includes(trig.replace(/\s+/g, ''))) continue;
       const compactTrig = trig.replace(/\s+/g, '');
       const coverage = compactTrig.length / compactQuery.length;
-      // Long specific CJK phrases (>= 4 chars) or high-coverage short signals (e.g. "收工了")
       if (compactTrig.length >= 4 || coverage >= 0.45) {
         return true;
       }
@@ -950,15 +1016,12 @@ function matchLexical(query, catalog, minConfidence) {
 
     const evidenceCount = countIndependentEvidence(queryUnits, tf);
 
-    // Reward exact skill shortName/id mention inside the query
     const shortLower = skill.shortName.toLowerCase();
     const hasExactNameHit =
       shortLower.length >= 4 &&
       new RegExp(`(?<![a-z0-9_])${escapeRegExp(shortLower)}(?![a-z0-9_])`, 'i').test(queryNorm);
     const strongExactName = hasExactNameHit && isSkillShapedToken(shortLower);
 
-    // Precision-first gate: require a strong trigger, exact hyphenated/underscored skill name,
-    // or >= 2 independent evidence units with sufficient BM25 score.
     if (!strongTrigger && !strongExactName && (evidenceCount < 2 || bm25 < 3.0)) {
       continue;
     }
@@ -1092,8 +1155,9 @@ export function routeLocally({
     return noMatchResponse(0);
   }
 
+  // Bind L1 cache key to catalog.builtAt so L1 entries never outlive catalog rebuilds
   const normQuery = normalizeQuery(trimmed);
-  const l1Key = `${catalogKey}|${normQuery}|${clampedConf}|${clampedBytes}`;
+  const l1Key = `${catalogKey}|${catalog.builtAt}|${normQuery}|${clampedConf}|${clampedBytes}`;
   const cached = getL1Entry(l1Key);
   if (cached) {
     return { ...cached, cache_match: cached.matched ? 'exact' : null };
@@ -1109,7 +1173,6 @@ export function routeLocally({
     return { ...miss };
   }
 
-  // Fail-closed static safety audit before returning any excerpt
   if (!isSafeSkillContent(hit.skill.rawContent)) {
     const blocked = noMatchResponse(candidateCount, {
       skill_id: hit.skill.id,
