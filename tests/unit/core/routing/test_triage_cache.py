@@ -881,3 +881,138 @@ class TestCanonicalNormalizationAndL2Similarity:
         assert cache.stats.exact_hits == 1
         assert cache.stats.misses == 0
         assert cache.stats.hit_rate == pytest.approx(1.0)
+
+
+class TestTriageCacheSemanticL2:
+    """Item 5: Optional embedding-backed L2b semantic cache (fail-open)."""
+
+    @staticmethod
+    def _mock_encoder(vector_map: dict[str, list[float]]):
+        def _encode(texts: list[str], **_kwargs: Any) -> list[list[float]]:
+            return [vector_map.get(t, [0.0, 0.0, 1.0]) for t in texts]
+
+        return _encode
+
+    def test_cross_language_paraphrase_hits_semantic_l2_and_skips_llm(
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Zero lexical overlap between EN and ZH queries hits L2b semantic cache."""
+        cache = TriageCache(tmp_path)
+        en_norm = TriageCache.normalize_for_key("check my pull request")
+        zh_norm = TriageCache.normalize_for_key("帮我审查这个 PR")
+        monkeypatch.setattr(
+            "vibesop.core.routing.triage_cache.encode_texts",
+            self._mock_encoder(
+                {
+                    en_norm: [1.0, 0.0, 0.0],
+                    zh_norm: [0.99, 0.141, 0.0],  # cosine ~ 0.99 >= 0.88
+                }
+            ),
+        )
+
+        cache.store("check my pull request", _CANDIDATES, _ROUTE)
+        assert cache.embeddings_path.exists()
+
+        service = _make_service(cache)
+        result = service.try_ai_triage("帮我审查这个 PR", _CANDIDATES)
+        assert result is not None
+        assert result.match.skill_id == "skill-a"
+        assert result.match.metadata["persistent_cache"] is True
+        assert result.match.metadata["cache_match"] == "semantic"
+        service._llm.call.assert_not_called()
+        assert cache.stats.semantic_hits == 1
+        assert cache.stats.hit_rate == pytest.approx(1.0)
+
+    def test_semantic_l2_blocks_negated_query(
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cache = TriageCache(tmp_path)
+        monkeypatch.setattr(
+            "vibesop.core.routing.triage_cache.encode_texts",
+            lambda texts, **_kw: [[1.0, 0.0, 0.0] for _ in texts],
+        )
+        cache.store("check my pull request", _CANDIDATES, _ROUTE)
+        fresh, _ = cache.lookup("不要审查这个 PR", _CANDIDATES, ttl_hours=72)
+        assert fresh is None
+        assert cache.stats.semantic_hits == 0
+
+    def test_semantic_l2_respects_candidate_hash_and_threshold(
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cache = TriageCache(tmp_path)
+        q1 = TriageCache.normalize_for_key("check my pull request")
+        q_far = TriageCache.normalize_for_key("unrelated database migration")
+        q_near = TriageCache.normalize_for_key("audit this code diff")
+        monkeypatch.setattr(
+            "vibesop.core.routing.triage_cache.encode_texts",
+            self._mock_encoder(
+                {
+                    q1: [1.0, 0.0, 0.0],
+                    q_far: [0.5, 0.866, 0.0],  # cosine = 0.50 < 0.88
+                    q_near: [0.99, 0.141, 0.0],  # cosine ~ 0.99 >= 0.88
+                }
+            ),
+        )
+        cache.store("check my pull request", _CANDIDATES, _ROUTE)
+
+        # Below threshold -> miss
+        fresh_far, _ = cache.lookup("unrelated database migration", _CANDIDATES, ttl_hours=72)
+        assert fresh_far is None
+
+        # Candidate pool changed -> miss even with high cosine
+        changed = [*_CANDIDATES, {"id": "skill-c", "intent": "extra"}]
+        fresh_changed, _ = cache.lookup("audit this code diff", changed, ttl_hours=72)
+        assert fresh_changed is None
+
+    def test_semantic_l2_blocks_conversation_wrapped_and_disabled_mode(
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        encode_mock = MagicMock(return_value=[[1.0, 0.0, 0.0]])
+        monkeypatch.setattr("vibesop.core.routing.triage_cache.encode_texts", encode_mock)
+
+        # index_similar=False never writes a vector
+        cache = TriageCache(tmp_path)
+        cache.store("wrapped turn", _CANDIDATES, _ROUTE, index_similar=False)
+        assert not cache.embeddings_path.exists()
+        encode_mock.assert_not_called()
+
+        # allow_similar=False never queries semantic L2
+        cache.store("check my pull request", _CANDIDATES, _ROUTE)
+        encode_mock.reset_mock()
+        fresh, _ = cache.lookup(
+            "audit my code diff", _CANDIDATES, ttl_hours=72, allow_similar=False
+        )
+        assert fresh is None
+        encode_mock.assert_not_called()
+
+        # semantic_enabled=False skips encoding on both store and lookup
+        disabled = TriageCache(tmp_path / "off", semantic_enabled=False)
+        disabled.store("check my pull request", _CANDIDATES, _ROUTE)
+        fresh2, _ = disabled.lookup("audit my code diff", _CANDIDATES, ttl_hours=72)
+        assert fresh2 is None
+        encode_mock.assert_not_called()
+
+    def test_semantic_l2_fails_open_without_backend_and_prunes_overwritten_negative(
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Missing backend (default conftest stub returns None) -> fail-open, no .npz
+        cache_no_ml = TriageCache(tmp_path / "no_ml")
+        cache_no_ml.store("check my pull request", _CANDIDATES, _ROUTE)
+        assert not cache_no_ml.embeddings_path.exists()
+        fresh, _ = cache_no_ml.lookup("audit my code diff", _CANDIDATES, ttl_hours=72)
+        assert fresh is None
+
+        # Overwriting positive entry with negative prunes vector from .npz
+        monkeypatch.setattr(
+            "vibesop.core.routing.triage_cache.encode_texts",
+            lambda texts, **_kw: [[1.0, 0.0, 0.0] for _ in texts],
+        )
+        cache = TriageCache(tmp_path / "prune")
+        cache.store("check my pull request", _CANDIDATES, _ROUTE)
+        assert TriageCache.key_for("check my pull request") in cache._vector_store.load()
+        cache.store(
+            "check my pull request",
+            _CANDIDATES,
+            {"skill_id": None, "confidence": 0.0, "source": "", "description": ""},
+        )
+        assert TriageCache.key_for("check my pull request") not in cache._vector_store.load()

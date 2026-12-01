@@ -89,6 +89,8 @@ htmlcov/
 .vibe/triage_cache.json
 .vibe/triage_cache.lock
 .vibe/triage_cache.salt
+.vibe/triage_embeddings.npz
+.vibe/triage_embeddings.npz.lock
 .vibe/triage_breaker.json
 .vibe/triage_breaker.json.lock
 .vibe/last_route.json

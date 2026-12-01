@@ -1176,3 +1176,10 @@ class TestUnifiedEmbeddingBackendAndVectorStoreInvariants:
         imports = _imported_from(target)
         assert ("vibesop.core.vector_store", "LocalVectorStore") in imports
         assert '.with_suffix(".npz.tmp")' not in target.read_text(encoding="utf-8")
+
+    def test_triage_cache_semantic_l2_uses_canonical_embedding_and_vector_store(self) -> None:
+        target = SRC_ROOT / "core" / "routing" / "triage_cache.py"
+        imports = _imported_from(target)
+        assert ("vibesop.core.embedding_loader", "encode_texts") in imports
+        assert ("vibesop.core.vector_store", "LocalVectorStore") in imports
+        assert ("vibesop.core.matching.similarity", "cosine_similarity_vectors") in imports

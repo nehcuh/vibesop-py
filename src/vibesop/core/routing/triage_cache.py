@@ -31,9 +31,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
+from vibesop.core.embedding_loader import DEFAULT_EMBEDDING_MODEL, encode_texts
+from vibesop.core.matching.similarity import cosine_similarity_vectors
 from vibesop.core.observability.task_id import normalize_query
 from vibesop.core.routing.intent_constraints import _NEGATED
 from vibesop.core.routing.lexical_recall import lexical_tokens
+from vibesop.core.vector_store import LocalVectorStore
 from vibesop.utils.redaction import redact_sensitive
 
 logger = logging.getLogger(__name__)
@@ -46,8 +51,12 @@ _TOKEN_HASH_LENGTH = 12
 #: is permitted (prevents short 1-2 word queries from colliding).
 MIN_SIMILAR_TOKENS = 3
 
-#: Minimum Jaccard similarity over salted token fingerprints for an L2 positive hit.
+#: Minimum Jaccard similarity over salted token fingerprints for an L2a positive hit.
 SIMILARITY_THRESHOLD = 0.80
+
+#: Minimum cosine similarity over query embeddings for an L2b semantic cache hit
+#: (requires optional ``[semantic]`` backend; fail-open when absent).
+SEMANTIC_SIMILARITY_THRESHOLD = 0.88
 
 _XML_WRAPPER_RE = re.compile(
     r"^\s*<[a-zA-Z_][\w\-]*(?:\s[^>]*)?>(.*?)</[a-zA-Z_][\w\-]*>\s*$",
@@ -57,6 +66,7 @@ _XML_WRAPPER_RE = re.compile(
 __all__ = [
     "MAX_ENTRIES",
     "MIN_SIMILAR_TOKENS",
+    "SEMANTIC_SIMILARITY_THRESHOLD",
     "SIMILARITY_THRESHOLD",
     "TriageCache",
     "TriageCacheStats",
@@ -69,6 +79,7 @@ class TriageCacheStats:
 
     exact_hits: int = 0
     similar_hits: int = 0
+    semantic_hits: int = 0
     negative_hits: int = 0
     stale_hits: int = 0
     misses: int = 0
@@ -76,7 +87,12 @@ class TriageCacheStats:
     @property
     def total_requests(self) -> int:
         return (
-            self.exact_hits + self.similar_hits + self.negative_hits + self.stale_hits + self.misses
+            self.exact_hits
+            + self.similar_hits
+            + self.semantic_hits
+            + self.negative_hits
+            + self.stale_hits
+            + self.misses
         )
 
     @property
@@ -84,12 +100,15 @@ class TriageCacheStats:
         total = self.total_requests
         if total == 0:
             return 0.0
-        return (self.exact_hits + self.similar_hits + self.negative_hits) / total
+        return (
+            self.exact_hits + self.similar_hits + self.semantic_hits + self.negative_hits
+        ) / total
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "exact_hits": self.exact_hits,
             "similar_hits": self.similar_hits,
+            "semantic_hits": self.semantic_hits,
             "negative_hits": self.negative_hits,
             "stale_hits": self.stale_hits,
             "misses": self.misses,
@@ -114,10 +133,22 @@ class TriageCache:
     # cheap to re-derive — cap them well below the positive TTL.
     NEGATIVE_TTL_HOURS = 6.0
 
-    def __init__(self, storage_dir: str | Path = ".vibe") -> None:
+    def __init__(
+        self,
+        storage_dir: str | Path = ".vibe",
+        *,
+        semantic_enabled: bool = True,
+        semantic_similarity_threshold: float = SEMANTIC_SIMILARITY_THRESHOLD,
+    ) -> None:
         self.cache_path = Path(storage_dir) / "triage_cache.json"
         self.lock_path = Path(storage_dir) / "triage_cache.lock"
         self.salt_path = Path(storage_dir) / "triage_cache.salt"
+        self.embeddings_path = Path(storage_dir) / "triage_embeddings.npz"
+        self._vector_store = LocalVectorStore(
+            self.embeddings_path, model_id=DEFAULT_EMBEDDING_MODEL
+        )
+        self.semantic_enabled = semantic_enabled
+        self.semantic_similarity_threshold = semantic_similarity_threshold
         self._salt: bytes | None = None
         self._stats = TriageCacheStats()
 
@@ -244,16 +275,22 @@ class TriageCache:
         *,
         allow_similar: bool = True,
         similarity_threshold: float = SIMILARITY_THRESHOLD,
+        semantic_similarity_threshold: float | None = None,
         record_miss: bool = True,
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         """Look up ``query``; returns ``(fresh_entry, stale_entry)``.
 
         1. L1 exact lookup on the canonically normalized query hash.
-        2. L2 similarity lookup (when L1 missed and ``allow_similar=True``):
+        2. L2a lexical similarity lookup (when L1 missed and ``allow_similar=True``):
            matches fresh positive entries for the exact same candidate pool and
            negation polarity whose salted token set clears
            ``similarity_threshold`` with at least ``MIN_SIMILAR_TOKENS``
            overlapping tokens, breaking ties by newest timestamp.
+        3. L2b optional semantic embedding lookup (when L2a missed,
+           ``allow_similar=True``, ``self.semantic_enabled=True``, and a
+           ``[semantic]`` backend is installed): matches fresh positive
+           non-negated entries for the exact same candidate pool whose cosine
+           similarity clears ``semantic_similarity_threshold``.
         """
         try:
             from vibesop.utils.file_lock import cross_process_lock
@@ -308,6 +345,24 @@ class TriageCache:
                 if similar is not None:
                     self._stats.similar_hits += 1
                     return similar, None
+
+                if self.semantic_enabled:
+                    sem_threshold = (
+                        self.semantic_similarity_threshold
+                        if semantic_similarity_threshold is None
+                        else semantic_similarity_threshold
+                    )
+                    semantic = self._lookup_semantic(
+                        query=query,
+                        data=data,
+                        cand_hash=cand_hash,
+                        now=now,
+                        ttl_hours=ttl_hours,
+                        similarity_threshold=sem_threshold,
+                    )
+                    if semantic is not None:
+                        self._stats.semantic_hits += 1
+                        return semantic, None
 
             if record_miss:
                 self._stats.misses += 1
@@ -377,6 +432,74 @@ class TriageCache:
         hit["_cache_similarity"] = round(best_key[0], 3)
         return hit
 
+    def _lookup_semantic(
+        self,
+        *,
+        query: str,
+        data: dict[str, Any],
+        cand_hash: str,
+        now: float,
+        ttl_hours: float,
+        similarity_threshold: float,
+    ) -> dict[str, Any] | None:
+        """L2b optional embedding-backed semantic lookup (fail-open, zero raw text on disk)."""
+        if self._has_negation(query):
+            return None
+
+        ttl_seconds = ttl_hours * 3600
+        eligible: dict[str, tuple[dict[str, Any], float]] = {}
+        for entry_key, entry in data.items():
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("v") != self.SCHEMA_VERSION:
+                continue
+            if not entry.get("skill_id"):
+                continue
+            if entry.get("candidates_hash") != cand_hash:
+                continue
+            if bool(entry.get("negated", False)):
+                continue
+            ts = float(entry.get("ts", 0))
+            if now - ts > ttl_seconds:
+                continue
+            eligible[entry_key] = (entry, ts)
+
+        if not eligible:
+            return None
+
+        stored_vectors = self._vector_store.load()
+        candidates_with_vec = [
+            (entry_key, eligible[entry_key][0], eligible[entry_key][1], stored_vectors[entry_key])
+            for entry_key in eligible
+            if entry_key in stored_vectors
+        ]
+        if not candidates_with_vec:
+            return None
+
+        normalized = self.normalize_for_key(query)
+        if not normalized:
+            return None
+        encoded = encode_texts([normalized], model_name=DEFAULT_EMBEDDING_MODEL)
+        if not encoded:
+            return None
+        query_vec = encoded[0]
+
+        best_entry: dict[str, Any] | None = None
+        best_key: tuple[float, float] = (0.0, 0.0)
+        for _entry_key, entry, ts, stored_vec in candidates_with_vec:
+            sim = cosine_similarity_vectors(query_vec, stored_vec.tolist())
+            cand_key = (sim, ts)
+            if sim >= similarity_threshold and cand_key > best_key:
+                best_key = cand_key
+                best_entry = entry
+
+        if best_entry is None:
+            return None
+        hit = dict(best_entry)
+        hit["_cache_match"] = "semantic"
+        hit["_cache_similarity"] = round(best_key[0], 4)
+        return hit
+
     def store(
         self,
         query: str,
@@ -388,8 +511,12 @@ class TriageCache:
         """Persist a triage result; evicts oldest entries past MAX_ENTRIES.
 
         Set ``index_similar=False`` for conversation-wrapped queries so prior
-        turns never pollute L2 similarity lookups.
+        turns never pollute L2 similarity or semantic lookups.
         """
+        entry_key = self.key_for(query)
+        is_negated = self._has_negation(query)
+        evicted_keys: list[str] = []
+        stored_ok = False
         try:
             from vibesop.utils.file_lock import cross_process_lock
 
@@ -409,14 +536,14 @@ class TriageCache:
                             if str(c.get("id", "")).lower() == str(route["skill_id"]).lower()
                         ]
                     ),
-                    "negated": self._has_negation(query),
+                    "negated": is_negated,
                     "ts": time.time(),
                 }
-                if index_similar and route.get("skill_id"):
+                if index_similar and route.get("skill_id") and not is_negated:
                     fps = self.token_fingerprints(query)
                     if len(fps) >= MIN_SIMILAR_TOKENS:
                         entry["token_hashes"] = fps
-                data[self.key_for(query)] = entry
+                data[entry_key] = entry
                 if len(data) > MAX_ENTRIES:
                     oldest = sorted(
                         data.items(),
@@ -424,9 +551,42 @@ class TriageCache:
                     )[: len(data) - MAX_ENTRIES]
                     for key, _ in oldest:
                         data.pop(key, None)
+                        evicted_keys.append(key)
                 self._write(data)
+                stored_ok = True
         except Exception as e:  # cache must never break routing
             logger.debug("Triage cache store unavailable: %s", e)
+
+        if not stored_ok:
+            return
+
+        # L2b semantic vector persistence runs outside triage_cache.lock so
+        # optional embedding inference never blocks concurrent JSON cache IO.
+        try:
+            can_index_semantic = (
+                self.semantic_enabled
+                and index_similar
+                and bool(route.get("skill_id"))
+                and not is_negated
+            )
+            if can_index_semantic:
+                normalized = self.normalize_for_key(query)
+                encoded = (
+                    encode_texts([normalized], model_name=DEFAULT_EMBEDDING_MODEL)
+                    if normalized
+                    else None
+                )
+                if encoded:
+                    vec = np.asarray(encoded[0], dtype=np.float32)
+                    self._vector_store.merge_and_save({entry_key: vec}, drop_keys=evicted_keys)
+                    return
+            drop_keys = list(evicted_keys)
+            if not can_index_semantic:
+                drop_keys.append(entry_key)
+            if drop_keys and self.embeddings_path.exists():
+                self._vector_store.merge_and_save({}, drop_keys=drop_keys)
+        except Exception as e:  # semantic index is strictly optional & fail-open
+            logger.debug("Triage semantic cache store skipped: %s", e)
 
     def _read(self) -> dict[str, Any] | None:
         """Read cache state; corrupt/missing state returns None (self-heals
