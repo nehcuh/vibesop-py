@@ -55,6 +55,20 @@ def serve(
         bool,
         typer.Option("--allow-remote", help="Allow binding non-loopback host (requires --token)"),
     ] = False,
+    allow_install: Annotated[
+        bool,
+        typer.Option(
+            "--allow-install/--no-allow-install",
+            help="Allow audited skill pack installation via POST /v1/skills/install",
+        ),
+    ] = True,
+    allow_untrusted_install: Annotated[
+        bool,
+        typer.Option(
+            "--allow-untrusted-install",
+            help="Also allow arbitrary https://github.com/<owner>/<repo> URLs (still audited)",
+        ),
+    ] = False,
 ) -> None:
     """Start the local VibeSOP companion server for Magpie gateway plugins."""
     from vibesop.gateway.server import create_app, validate_bind_host
@@ -74,6 +88,8 @@ def serve(
         auth_token=token,
         allowed_roots=tuple(allowed_root) if allowed_root else None,
         allowed_http_hosts=None if allow_remote else ("127.0.0.1", "localhost", "::1"),
+        allow_install=allow_install,
+        allow_untrusted_install=allow_untrusted_install,
     )
     typer.echo(
         f"VibeSOP companion gateway listening on http://{validated_host}:{port}",

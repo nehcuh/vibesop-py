@@ -584,15 +584,42 @@ function buildSkillRecord(rootReal, skillFileReal, content) {
   return skill;
 }
 
+function expandHomePath(rawPath) {
+  const s = String(rawPath || '').trim();
+  if (!s) return '';
+  if (s === '~') return os.homedir();
+  if (s.startsWith('~/') || s.startsWith('~\\')) {
+    return path.join(os.homedir(), s.slice(2));
+  }
+  return s;
+}
+
+function normalizeExtraSkillDirs(extraSkillDirs) {
+  if (!Array.isArray(extraSkillDirs)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const raw of extraSkillDirs) {
+    if (out.length >= 16) break;
+    if (typeof raw !== 'string') continue;
+    const expanded = expandHomePath(raw);
+    if (!expanded || expanded.includes('\0')) continue;
+    const resolved = path.resolve(expanded);
+    if (seen.has(resolved)) continue;
+    seen.add(resolved);
+    out.push(resolved);
+  }
+  return out;
+}
+
 /**
  * Safely discover SKILL.md files under configured roots with strict depth,
  * count, file size, and symlink containment guards.
  */
-export function discoverSkills({ cwd = '', skillDirs = null } = {}) {
+export function discoverSkills({ cwd = '', skillDirs = null, extraSkillDirs = [] } = {}) {
   const roots =
     Array.isArray(skillDirs) && skillDirs.length > 0
-      ? skillDirs.map((d) => path.resolve(String(d)))
-      : defaultSkillRoots(cwd);
+      ? skillDirs.map((d) => path.resolve(expandHomePath(String(d))))
+      : [...defaultSkillRoots(cwd), ...normalizeExtraSkillDirs(extraSkillDirs)];
 
   const skills = [];
   const seenIds = new Set();
@@ -783,16 +810,20 @@ function buildCatalogIndex(skills) {
   };
 }
 
-function getCatalog({ cwd = '', skillDirs = null } = {}) {
+function getCatalog({ cwd = '', skillDirs = null, extraSkillDirs = [] } = {}) {
+  const normalizedExtra = normalizeExtraSkillDirs(extraSkillDirs);
   const key = JSON.stringify({
     cwd: typeof cwd === 'string' ? cwd.trim() : '',
-    skillDirs: Array.isArray(skillDirs) ? skillDirs.map((d) => path.resolve(String(d))) : null,
+    skillDirs: Array.isArray(skillDirs)
+      ? skillDirs.map((d) => path.resolve(expandHomePath(String(d))))
+      : null,
+    extraSkillDirs: normalizedExtra,
   });
   const cached = catalogCache.get(key);
   if (cached && Date.now() - cached.builtAt < CATALOG_TTL_MS) {
     return { key, catalog: cached };
   }
-  const skills = discoverSkills({ cwd, skillDirs });
+  const skills = discoverSkills({ cwd, skillDirs, extraSkillDirs: normalizedExtra });
   const catalog = buildCatalogIndex(skills);
   catalogCache.delete(key);
   catalogCache.set(key, catalog);
@@ -1171,6 +1202,7 @@ export function routeLocally({
   query = '',
   cwd = '',
   skillDirs = null,
+  extraSkillDirs = [],
   minConfidence = 0.72,
   maxBytes = 3200,
 } = {}) {
@@ -1184,7 +1216,7 @@ export function routeLocally({
     Math.max(256, Math.min(12000, Number.isFinite(Number(maxBytes)) ? Number(maxBytes) : 3200)),
   );
 
-  const { key: catalogKey, catalog } = getCatalog({ cwd, skillDirs });
+  const { key: catalogKey, catalog } = getCatalog({ cwd, skillDirs, extraSkillDirs });
   const candidateCount = catalog.skills.length;
   if (candidateCount === 0) {
     return noMatchResponse(0);

@@ -1,6 +1,7 @@
 /**
  * Magpie Plugin Tools (`main` entry) — exposed by Magpie at `/mcp/magpie/tools`
- * as `vibesop_route_skill`, `vibesop_audit_skill`, and `vibesop_verify_delivery`.
+ * as `vibesop_route_skill`, `vibesop_audit_skill`, `vibesop_verify_delivery`,
+ * `vibesop_recommended_skills`, and `vibesop_install_skill`.
  *
  * Security notes:
  * - Magpie's `serveMCP` already guards `/mcp/magpie/tools` against web pages and
@@ -10,9 +11,17 @@
  */
 
 import { isLoopbackUrl } from './vibesop.hooks.mjs';
+import {
+  FEATURED_SKILLS,
+  TRUSTED_PACKS,
+  filterFeaturedSkills,
+  getAvailableStacks,
+} from './page/featured-catalog.mjs';
 
 const DEFAULT_DAEMON_URL = 'http://127.0.0.1:3489';
 const MAX_QUERY_CHARS = 16000;
+const DEFAULT_TIMEOUT_MS = 10000;
+const INSTALL_TIMEOUT_MS = 60000;
 
 function getDaemonConfig() {
   const rawUrl = (process.env.VIBE_SERVE_URL || DEFAULT_DAEMON_URL).trim().replace(/\/+$/, '');
@@ -39,25 +48,50 @@ function assertToolCallerTrusted(ctx) {
   }
 }
 
-async function postDaemon(path, payload, ctx) {
+function buildAbortSignal(ctx, timeoutMs) {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const abortSignal = ctx?.abort;
+  if (abortSignal && typeof AbortSignal.any === 'function') {
+    return AbortSignal.any([abortSignal, timeoutSignal]);
+  }
+  return timeoutSignal;
+}
+
+async function getDaemon(path, ctx, timeoutMs = DEFAULT_TIMEOUT_MS) {
   assertToolCallerTrusted(ctx);
   const { url, headers } = getDaemonConfig();
   if (!isLoopbackUrl(url)) {
     throw new Error(`Refusing non-loopback VibeSOP daemon URL: ${url}`);
   }
-  const timeoutSignal = AbortSignal.timeout(10000);
-  const abortSignal = ctx?.abort;
-  const signal =
-    abortSignal && typeof AbortSignal.any === 'function'
-      ? AbortSignal.any([abortSignal, timeoutSignal])
-      : timeoutSignal;
+  const getHeaders = {};
+  if (headers.Authorization) {
+    getHeaders.Authorization = headers.Authorization;
+  }
+  const resp = await fetch(`${url}${path}`, {
+    method: 'GET',
+    headers: getHeaders,
+    redirect: 'error',
+    signal: buildAbortSignal(ctx, timeoutMs),
+  });
+  const text = await resp.text();
+  if (!resp.ok) {
+    throw new Error(`VibeSOP daemon ${path} returned HTTP ${resp.status}: ${text.slice(0, 200)}`);
+  }
+  return JSON.parse(text);
+}
 
+async function postDaemon(path, payload, ctx, timeoutMs = DEFAULT_TIMEOUT_MS) {
+  assertToolCallerTrusted(ctx);
+  const { url, headers } = getDaemonConfig();
+  if (!isLoopbackUrl(url)) {
+    throw new Error(`Refusing non-loopback VibeSOP daemon URL: ${url}`);
+  }
   const resp = await fetch(`${url}${path}`, {
     method: 'POST',
     headers,
     body: JSON.stringify(payload),
     redirect: 'error',
-    signal,
+    signal: buildAbortSignal(ctx, timeoutMs),
   });
   const text = await resp.text();
   if (!resp.ok) {
@@ -181,6 +215,120 @@ export function createVibeSOPTools() {
             cwd: args.cwd || ctx?.directory || null,
           },
           ctx,
+        );
+      },
+    },
+
+    recommended_skills: {
+      description:
+        'List VibeSOP curated recommended skills (FeaturedRegistry + trusted packs + built-in core skills), optionally filtered by tech stack, category, or keyword. Falls back to the built-in offline catalog if vibe serve is not running.',
+      args: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          stack: {
+            type: 'string',
+            description: 'Optional tech stack filter (e.g. python, typescript, javascript, go, rust).',
+          },
+          category: {
+            type: 'string',
+            description: 'Optional category filter (e.g. development, debugging, design, general).',
+          },
+          query: {
+            type: 'string',
+            description: 'Optional keyword search across skill name, description, and tags.',
+          },
+          cwd: {
+            type: 'string',
+            description: 'Optional project root for checking installed status.',
+          },
+          include_builtin: {
+            type: 'boolean',
+            description: 'Include built-in core skills summary when companion daemon is online (default true).',
+          },
+        },
+      },
+      async execute(args = {}, ctx) {
+        assertToolCallerTrusted(ctx);
+        const params = new URLSearchParams();
+        if (args.stack) params.set('stack', String(args.stack).slice(0, 64));
+        if (args.category) params.set('category', String(args.category).slice(0, 64));
+        if (args.query) params.set('query', String(args.query).slice(0, 256));
+        const cwd = args.cwd || ctx?.directory || '';
+        if (cwd) params.set('cwd', String(cwd).slice(0, 1024));
+        if (args.include_builtin === false) params.set('include_builtin', 'false');
+        const qs = params.toString();
+        const reqPath = qs ? `/v1/skills/recommended?${qs}` : '/v1/skills/recommended';
+
+        try {
+          return await getDaemon(reqPath, ctx);
+        } catch (err) {
+          // Only fail over to offline catalog on unreachable daemon; surface auth/policy HTTP errors
+          if (err instanceof Error && /returned HTTP (401|403|400)/.test(err.message)) {
+            throw err;
+          }
+          const filtered = filterFeaturedSkills({
+            stack: args.stack,
+            category: args.category,
+            query: args.query,
+          });
+          return {
+            featured: filtered.map((s) => ({ ...s, installed: false })),
+            trusted_packs: { ...TRUSTED_PACKS },
+            builtin_skills: [],
+            stacks_available: getAvailableStacks(FEATURED_SKILLS),
+            total_featured: filtered.length,
+            total_builtin: 0,
+            offline_fallback: true,
+          };
+        }
+      },
+    },
+
+    install_skill: {
+      description:
+        'Audit and install an external skill pack via vibe serve PackInstaller (strict SkillSecurityAuditor pre-install gate). Accepts trusted pack names (superpowers, mattpocock, omx, gstack) or https://github.com/<owner>/<repo> when enabled on server.',
+      args: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['source'],
+        properties: {
+          source: {
+            type: 'string',
+            description:
+              'Trusted pack name (superpowers, mattpocock, omx, gstack) or https://github.com/<owner>/<repo> URL.',
+          },
+          scope: {
+            type: 'string',
+            enum: ['project', 'global'],
+            description: 'Install target scope: "project" (.vibe/skills, default) or "global" (~/.config/skills).',
+          },
+          cwd: {
+            type: 'string',
+            description: 'Optional project root for project-scope installation.',
+          },
+          upgrade: {
+            type: 'boolean',
+            description: 'Allow updating an already-installed pack whose revision changed (default false).',
+          },
+        },
+      },
+      async execute(args, ctx) {
+        const source = String(args.source || '').trim();
+        if (!source) {
+          throw new Error('Provide a non-empty "source" pack name or GitHub HTTPS URL.');
+        }
+        const scope = args.scope === 'global' ? 'global' : 'project';
+        return postDaemon(
+          '/v1/skills/install',
+          {
+            source: source.slice(0, 512),
+            scope,
+            cwd: args.cwd || ctx?.directory || null,
+            upgrade: args.upgrade === true,
+          },
+          ctx,
+          INSTALL_TIMEOUT_MS,
         );
       },
     },

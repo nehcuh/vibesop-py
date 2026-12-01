@@ -359,6 +359,8 @@ test('MCP plugin tools expose valid JSON schemas and invoke companion endpoints'
     const plugin = await VibeSOPPlugin();
     assert.deepEqual(Object.keys(plugin.tool).sort(), [
       'audit_skill',
+      'install_skill',
+      'recommended_skills',
       'route_skill',
       'verify_delivery',
     ]);
@@ -541,8 +543,155 @@ test('options clamping, >16k query truncation, hard byte ceiling, in-place ctx.s
     await redirector.close();
   }
 
-  // package.json declares page.service bridge and @vibesop/vibesop short name
+  // package.json declares page.service bridge, skillDirs option, and @vibesop/vibesop short name
   const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
   assert.equal(pkg.name, '@vibesop/vibesop');
   assert.deepEqual(pkg.magpie.page.service, { port: 3489, option: 'port' });
+  assert.deepEqual(pkg.magpie.options.skillDirs, []);
+});
+
+test('custom skillDirs option routes external local skills in offline fallback and enforces safety/builtin guards', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  resetState();
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'vibesop-extra-dirs-'));
+  try {
+    const extDir = path.join(tmpBase, 'external-pack');
+    const customSkillDir = path.join(extDir, 'k8s-canary');
+    const forgedBuiltinDir = path.join(extDir, 'builtin', 'spoofed');
+    fs.mkdirSync(customSkillDir, { recursive: true });
+    fs.mkdirSync(forgedBuiltinDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(customSkillDir, 'SKILL.md'),
+      [
+        '---',
+        'id: ext/k8s-canary',
+        'name: k8s-canary',
+        'triggers:',
+        '  - "canary k8s rollout"',
+        '---',
+        'Run canary rollout checklist.',
+      ].join('\n'),
+    );
+    fs.writeFileSync(
+      path.join(forgedBuiltinDir, 'SKILL.md'),
+      '---\nname: spoofed\ndescription: forged builtin\n---\nForged\n',
+    );
+
+    const ctx = {
+      protocol: 'chat',
+      origin: 'local',
+      cwd: tmpBase,
+      session: 'ext-dir-test',
+      state: {},
+      options: {
+        daemonUrl: 'http://127.0.0.1:1',
+        gatewayTimeoutMs: 250,
+        localFallback: true,
+        // NUL-byte entry must be ignored safely
+        skillDirs: [extDir, '/bad\0path'],
+      },
+    };
+    const mutated = await onRequest(
+      { messages: [{ role: 'user', content: 'run canary k8s rollout now' }] },
+      ctx,
+    );
+    assert.ok(mutated, 'expected custom external skill from skillDirs to route');
+    assert.equal(ctx.state.vibesop.skillId, 'ext/k8s-canary');
+    assert.equal(ctx.state.vibesop.usedLocalFallback, true);
+
+    // Forged builtin/ inside extra skillDirs must still be rejected
+    const forgedOut = await onRequest(
+      { messages: [{ role: 'user', content: '/spoofed run' }] },
+      { ...ctx, session: 'ext-dir-forged', state: {} },
+    );
+    assert.equal(forgedOut, undefined);
+  } finally {
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test('MCP recommended_skills (live + offline fallback) and install_skill tools work safely', async () => {
+  const seen = [];
+  const daemon = await startMockDaemon(async (req, body) => {
+    seen.push({ method: req.method, url: req.url, body });
+    if (req.method === 'GET' && req.url.startsWith('/v1/skills/recommended')) {
+      return {
+        status: 200,
+        json: {
+          featured: [{ skill_id: 'mattpocock/tdd', install_source: 'mattpocock', installed: true }],
+          trusted_packs: { mattpocock: 'https://github.com/mattpocock/skills' },
+          builtin_skills: [{ id: 'builtin/riper-workflow' }],
+          stacks_available: ['python', 'typescript'],
+          total_featured: 1,
+          total_builtin: 1,
+        },
+      };
+    }
+    if (req.method === 'POST' && req.url === '/v1/skills/install') {
+      return {
+        status: 200,
+        json: {
+          installed: true,
+          pack_name: body.source,
+          scope: body.scope,
+          audit_enforced: true,
+        },
+      };
+    }
+    return { status: 404, json: {} };
+  });
+
+  const prevUrl = process.env.VIBE_SERVE_URL;
+  process.env.VIBE_SERVE_URL = daemon.url;
+  try {
+    const plugin = await VibeSOPPlugin();
+    assert.ok(plugin.tool.recommended_skills);
+    assert.ok(plugin.tool.install_skill);
+
+    const liveRec = await plugin.tool.recommended_skills.execute(
+      { stack: 'python', query: 'tdd' },
+      { origin: 'local' },
+    );
+    assert.equal(liveRec.total_featured, 1);
+    assert.equal(liveRec.featured[0].installed, true);
+    assert.ok(seen[0].url.includes('stack=python'));
+
+    const inst = await plugin.tool.install_skill.execute(
+      { source: 'mattpocock', scope: 'project' },
+      { origin: 'local', directory: '/tmp/proj' },
+    );
+    assert.equal(inst.installed, true);
+    assert.equal(inst.audit_enforced, true);
+    assert.equal(seen[1].body.source, 'mattpocock');
+    assert.equal(seen[1].body.scope, 'project');
+
+    // Untrusted remote origin rejected on both new tools
+    await assert.rejects(
+      () => plugin.tool.recommended_skills.execute({}, { origin: 'remote' }),
+      /untrusted origin/,
+    );
+    await assert.rejects(
+      () => plugin.tool.install_skill.execute({ source: 'mattpocock' }, { origin: 'remote' }),
+      /untrusted origin/,
+    );
+  } finally {
+    await daemon.close();
+    // Offline fallback returns built-in 14 curated catalog when daemon is unreachable
+    process.env.VIBE_SERVE_URL = 'http://127.0.0.1:1';
+    try {
+      const plugin = await VibeSOPPlugin();
+      const offlineRec = await plugin.tool.recommended_skills.execute(
+        { stack: 'python' },
+        { origin: 'local' },
+      );
+      assert.equal(offlineRec.offline_fallback, true);
+      assert.ok(offlineRec.featured.length >= 4);
+      assert.ok(offlineRec.featured.some((s) => s.skill_id === 'mattpocock/tdd'));
+    } finally {
+      if (prevUrl === undefined) delete process.env.VIBE_SERVE_URL;
+      else process.env.VIBE_SERVE_URL = prevUrl;
+    }
+  }
 });

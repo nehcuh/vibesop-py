@@ -1249,6 +1249,10 @@ class TestMagpieGatewayAndPluginInvariants:
             ("vibesop.core.orchestration.plan_tracker", "PlanTracker"),
             ("vibesop.core.orchestration.verification_loop", "is_acceptance_failure"),
             ("vibesop.core.orchestration.verification_loop", "is_verified_success"),
+            ("vibesop.core.skills.featured_registry", "FeaturedRegistry"),
+            ("vibesop.installer.pack_installer", "PackInstaller"),
+            ("vibesop.constants", "TRUSTED_PACKS"),
+            ("vibesop.utils.pack_name", "sanitize_pack_name"),
         }
         missing = required_imports - imports
         assert not missing, (
@@ -1324,6 +1328,7 @@ class TestMagpieGatewayAndPluginInvariants:
         assert options.get("minConfidenceSubagent") == 0.6
         assert options.get("localFallback") is True
         assert options.get("trustRemote") is False
+        assert options.get("skillDirs") == []
 
         declared_files = set(manifest.get("files") or [])
         required_files = {
@@ -1344,9 +1349,66 @@ class TestMagpieGatewayAndPluginInvariants:
             "tools.mjs",
             "page/index.html",
             "page/page.js",
+            "page/featured-catalog.mjs",
         ):
             assert (plugin_dir / rel).is_file(), f"Missing plugin runtime file: {rel}"
 
         tools_src = (plugin_dir / "tools.mjs").read_text(encoding="utf-8")
-        for tool_name in ("route_skill", "audit_skill", "verify_delivery"):
+        for tool_name in (
+            "route_skill",
+            "audit_skill",
+            "verify_delivery",
+            "recommended_skills",
+            "install_skill",
+        ):
             assert tool_name in tools_src, f"tools.mjs must expose {tool_name}"
+
+        # Sidebar UI must never use innerHTML (XSS defense)
+        page_js = (plugin_dir / "page" / "page.js").read_text(encoding="utf-8")
+        assert "innerHTML" not in page_js, "page/page.js must use safe DOM APIs, not innerHTML"
+
+    def test_magpie_plugin_featured_catalog_matches_python_registry(self) -> None:
+        import json
+        import shutil
+        import subprocess
+
+        from vibesop.constants import TRUSTED_PACKS
+        from vibesop.core.skills.featured_registry import DEFAULT_FEATURED_SKILLS
+
+        catalog_path = (
+            SRC_ROOT.parents[1] / "packages" / "magpie-plugin" / "page" / "featured-catalog.mjs"
+        )
+        assert catalog_path.is_file()
+
+        node_bin = shutil.which("node")
+        if node_bin:
+            proc = subprocess.run(
+                [
+                    node_bin,
+                    "--input-type=module",
+                    "-e",
+                    (
+                        f"import {{ FEATURED_SKILLS, TRUSTED_PACKS }} from {json.dumps(catalog_path.as_uri())};"
+                        "console.log(JSON.stringify({ featured: FEATURED_SKILLS, trusted: TRUSTED_PACKS }));"
+                    ),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            data = json.loads(proc.stdout)
+            js_pairs = [(s["skill_id"], s["install_source"]) for s in data["featured"]]
+            py_pairs = [(s["skill_id"], s["install_source"]) for s in DEFAULT_FEATURED_SKILLS]
+            assert js_pairs == py_pairs, (
+                "packages/magpie-plugin/page/featured-catalog.mjs drifted from DEFAULT_FEATURED_SKILLS"
+            )
+            assert data["trusted"] == TRUSTED_PACKS, (
+                "packages/magpie-plugin/page/featured-catalog.mjs TRUSTED_PACKS drifted from vibesop.constants"
+            )
+        else:
+            # Fallback static check on Node-less CI runners
+            text = catalog_path.read_text(encoding="utf-8")
+            for entry in DEFAULT_FEATURED_SKILLS:
+                assert entry["skill_id"] in text
+            for pack_name, pack_url in TRUSTED_PACKS.items():
+                assert pack_name in text and pack_url in text

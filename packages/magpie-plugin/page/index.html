@@ -38,27 +38,31 @@
       background: var(--bg);
       color: var(--text);
     }
-    .wrap { max-width: 820px; margin: 0 auto; }
+    .wrap { max-width: 860px; margin: 0 auto; }
     .header { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 16px; }
     h1 { margin: 0; font-size: 18px; }
+    h2 { margin: 0 0 8px 0; font-size: 15px; }
     .sub { color: var(--muted); font-size: 13px; margin-top: 2px; }
-    .badge { padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; border: 1px solid var(--border); }
+    .badge { padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; border: 1px solid var(--border); white-space: nowrap; }
     .badge.ok { color: var(--ok); border-color: var(--ok); }
     .badge.err { color: var(--err); border-color: var(--err); }
+    .badge.warn { color: var(--warn); border-color: var(--warn); }
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin: 16px 0; }
-    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px; margin-bottom: 14px; }
+    .grid .card { margin-bottom: 0; }
     .label { font-size: 12px; color: var(--muted); }
     .value { font-size: 22px; font-weight: 700; margin-top: 4px; }
     .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-    input[type="text"] {
+    input[type="text"], input[type="password"], select {
       flex: 1;
-      min-width: 220px;
+      min-width: 150px;
       padding: 8px 10px;
       border-radius: 8px;
       border: 1px solid var(--border);
       background: var(--bg);
       color: var(--text);
     }
+    select { flex: 0 0 auto; min-width: 130px; }
     button {
       padding: 8px 14px;
       border-radius: 8px;
@@ -68,8 +72,31 @@
       font-weight: 600;
       cursor: pointer;
     }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.secondary { background: transparent; color: var(--accent); }
     code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
-    .note { color: var(--muted); font-size: 12px; margin-top: 10px; }
+    .note { color: var(--muted); font-size: 12px; margin-top: 8px; }
+    .status-msg { font-size: 12px; margin-top: 8px; min-height: 18px; }
+    .status-msg.ok { color: var(--ok); }
+    .status-msg.err { color: var(--err); }
+    .skill-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 10px; margin-top: 12px; }
+    .skill-item {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 8px;
+      background: var(--bg);
+    }
+    .skill-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+    .skill-title { font-weight: 600; font-size: 13px; }
+    .skill-meta { font-size: 11px; color: var(--muted); }
+    .skill-desc { font-size: 12px; color: var(--muted); line-height: 1.45; }
+    .skill-foot { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 4px; }
+    .pill { font-size: 11px; padding: 2px 7px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
+    .pill.installed { color: var(--ok); border-color: var(--ok); }
   </style>
 </head>
 <body>
@@ -86,10 +113,10 @@
       <div class="row">
         <input id="daemon-url" type="text" value="http://127.0.0.1:3489" aria-label="VibeSOP Daemon URL" />
         <input id="daemon-token" type="password" placeholder="可选 Bearer Token" aria-label="Optional Bearer Token" />
-        <button id="btn-refresh" type="button">测试连接 / 刷新统计</button>
+        <button id="btn-refresh" type="button">测试连接 / 刷新</button>
       </div>
       <div class="note">
-        在 Magpie 窗口内通过 <code>magpie.page.service</code> 桥接至本机 <code>vibe serve --port 3489</code>（若启用了 <code>--token</code>，可在上方填写 Bearer Token）。
+        在 Magpie 窗口内通过 <code>magpie.page.service</code> 桥接至本机 <code>vibe serve --port 3489</code>（若启用了 <code>--token</code>，可在上方填写 Bearer Token）。自定义本地技能目录可在插件选项 <code>skillDirs</code> 中配置。
       </div>
     </div>
 
@@ -103,11 +130,40 @@
     </div>
 
     <div class="card">
+      <div class="header" style="margin-bottom: 10px;">
+        <div>
+          <h2>推荐技能与外部技能安装</h2>
+          <div id="catalog-summary" class="sub">内置 14 项精选外部推荐技能（含 4 个可信技能包）· 经 SkillSecurityAuditor 预检后安装</div>
+        </div>
+      </div>
+
+      <div class="row" style="margin-bottom: 10px;">
+        <input id="install-source" type="text" placeholder="可信包名（mattpocock / superpowers / omx / gstack）或 GitHub HTTPS URL" aria-label="External skill pack source" />
+        <select id="install-scope" aria-label="Install scope">
+          <option value="project">项目级 (.vibe/skills)</option>
+          <option value="global">全局 (~/.config/skills)</option>
+        </select>
+        <button id="btn-install-custom" type="button">审计并安装</button>
+      </div>
+      <div id="install-status" class="status-msg" role="status" aria-live="polite"></div>
+
+      <div class="row" style="margin-top: 10px;">
+        <select id="filter-stack" aria-label="Filter by tech stack">
+          <option value="">全部技术栈</option>
+        </select>
+        <input id="filter-query" type="text" placeholder="按名称、标签或用途筛选推荐技能…" aria-label="Search recommended skills" />
+      </div>
+      <div id="recommended-list" class="skill-list"></div>
+    </div>
+
+    <div class="card">
       <div class="label">MCP 工具入口（通过 Magpie <code>/mcp/magpie/tools</code> 自动暴露给所有 Agent）</div>
       <ul>
         <li><code>vibesop_route_skill</code> — 单任务/子智能体精准技能路由（带安全审计与有界摘要）</li>
         <li><code>vibesop_audit_skill</code> — 静态提示词注入与外泄扫描（<code>SkillSecurityAuditor</code>）</li>
         <li><code>vibesop_verify_delivery</code> — Default-Deny 确定性验收与 <code>PlanTracker</code> 状态检查</li>
+        <li><code>vibesop_recommended_skills</code> — 按技术栈/关键词浏览精选推荐技能与内置核心技能</li>
+        <li><code>vibesop_install_skill</code> — 经安全审计门禁安装可信技能包或 GitHub 外部技能</li>
       </ul>
     </div>
   </div>

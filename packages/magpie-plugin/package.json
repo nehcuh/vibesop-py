@@ -59,7 +59,8 @@
       "allowAiTriage": false,
       "observeAdoption": true,
       "trustRemote": false,
-      "localFallback": true
+      "localFallback": true,
+      "skillDirs": []
     }
   },
   "scripts": {

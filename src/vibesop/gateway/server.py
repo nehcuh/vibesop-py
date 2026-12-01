@@ -33,27 +33,32 @@ from __future__ import annotations
 import hmac
 import logging
 import os
+import re
 import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException, Header, Request
+from fastapi import FastAPI, HTTPException, Header, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from vibesop._version import __version__
+from vibesop.constants import TRUSTED_PACKS
 from vibesop.core.orchestration.plan_tracker import PlanTracker
 from vibesop.core.orchestration.verification_loop import (
     is_acceptance_failure,
     is_verified_success,
 )
 from vibesop.core.routing.lightweight_api import LightweightRouter
+from vibesop.core.skills.featured_registry import FeaturedRegistry
+from vibesop.installer.pack_installer import PackInstaller
 from vibesop.llm.magpie import create_magpie_provider, discover_magpie_base_url
 from vibesop.security.skill_auditor import SkillSecurityAuditor
 from vibesop.utils.bundled import resolve_builtin_skills_dir
+from vibesop.utils.pack_name import sanitize_pack_name
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +72,9 @@ _DEFAULT_SUBAGENT_MIN_CONFIDENCE = 0.60
 _AVG_SKILL_PROMPT_TOKENS = 420
 _MAGPIE_PROBE_TTL_SECONDS = 60.0
 _LOCAL_PROVIDERS = frozenset({"ollama", "magpie"})
+_GITHUB_HTTPS_URL_RE = re.compile(
+    r"^https://github\.com/([A-Za-z0-9][A-Za-z0-9_.-]{0,99})/([A-Za-z0-9][A-Za-z0-9_.-]{0,99})(?:\.git)?/?$"
+)
 
 __all__ = [
     "DEFAULT_HOST",
@@ -185,6 +193,53 @@ class VerifyDeliveryRequest(BaseModel):
     cwd: str | None = None
 
 
+class InstallSkillRequest(BaseModel):
+    source: str = Field(..., min_length=1, max_length=512)
+    scope: Literal["project", "global"] = "project"
+    cwd: str | None = None
+    upgrade: bool = False
+
+
+def _resolve_install_source(
+    raw_source: str, *, allow_untrusted_install: bool
+) -> tuple[str, str, bool]:
+    """Validate and resolve a skill pack install source to ``(pack_name, url, trusted)``."""
+    source = raw_source.strip()
+    if not source or any(ch.isspace() or ord(ch) < 32 for ch in source):
+        raise HTTPException(status_code=400, detail="Invalid install source")
+
+    if source in TRUSTED_PACKS:
+        return sanitize_pack_name(source), TRUSTED_PACKS[source], True
+
+    match = _GITHUB_HTTPS_URL_RE.fullmatch(source)
+    if match:
+        owner, repo = match.group(1), match.group(2)
+        if ".." in owner or ".." in repo:
+            raise HTTPException(status_code=400, detail="Invalid GitHub repository path")
+        if not allow_untrusted_install:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "Untrusted GitHub URL installs are disabled on this server; "
+                    "pass --allow-untrusted-install to vibe serve or choose a trusted pack."
+                ),
+            )
+        repo_clean = repo[:-4] if repo.endswith(".git") else repo
+        try:
+            pack_name = sanitize_pack_name(repo_clean)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid pack name: {exc}") from exc
+        return pack_name, f"https://github.com/{owner}/{repo_clean}", False
+
+    raise HTTPException(
+        status_code=400,
+        detail=(
+            "Unsupported install source; provide a trusted pack name "
+            f"({', '.join(sorted(TRUSTED_PACKS))}) or an https://github.com/<owner>/<repo> URL."
+        ),
+    )
+
+
 @dataclass
 class _PooledRouter:
     router: LightweightRouter
@@ -216,6 +271,8 @@ class GatewayState:
         magpie_auto: bool = True,
         auth_token: str | None = None,
         allowed_roots: tuple[Path, ...] | None = None,
+        allow_install: bool = True,
+        allow_untrusted_install: bool = False,
     ) -> None:
         self.default_project_root = Path(default_project_root).resolve()
         self.allow_ai_triage = allow_ai_triage
@@ -224,8 +281,11 @@ class GatewayState:
         self.allowed_roots = (
             tuple(Path(r).resolve() for r in allowed_roots) if allowed_roots is not None else None
         )
+        self.allow_install = allow_install
+        self.allow_untrusted_install = allow_untrusted_install
         self.started_at = time.monotonic()
         self._lock = threading.Lock()
+        self._install_lock = threading.Lock()
         self._routers: OrderedDict[tuple[Path, bool], _PooledRouter] = OrderedDict()
         self._telemetry = _TelemetryCounters()
         self._magpie_url: str | None = None
@@ -489,6 +549,155 @@ class GatewayState:
             "plan": plan_summary,
         }
 
+    def _invalidate_project_routers(self, project_root: Path) -> None:
+        with self._lock:
+            self._routers.pop((project_root, False), None)
+            self._routers.pop((project_root, True), None)
+
+    def recommended_skills(
+        self,
+        *,
+        stack: str | None = None,
+        category: str | None = None,
+        query: str | None = None,
+        cwd: str | None = None,
+        include_builtin: bool = True,
+    ) -> dict[str, Any]:
+        project_root = self.resolve_project_root(cwd)
+        registry = FeaturedRegistry(project_root=project_root)
+
+        entries = list(registry.skills)
+        if stack and stack.strip():
+            stack_lc = stack.strip().lower()
+            entries = [s for s in entries if any(st.lower() == stack_lc for st in s.stacks)]
+        if category and category.strip():
+            cat_lc = category.strip().lower()
+            entries = [s for s in entries if s.category.lower() == cat_lc]
+        if query and query.strip():
+            kw = query.strip().lower()
+            entries = [
+                s
+                for s in entries
+                if kw in s.skill_id.lower()
+                or kw in s.name.lower()
+                or kw in s.description.lower()
+                or kw in s.category.lower()
+                or any(kw in t.lower() for t in s.tags)
+            ]
+        entries.sort(key=lambda s: (s.priority, s.quality_rating), reverse=True)
+
+        pooled = self._get_pooled_router(project_root, allow_ai_triage=False)
+        candidates: list[dict[str, Any]] = []
+        with pooled.lock:
+            underlying = pooled.router._get_router()
+            cm = getattr(underlying, "_candidate_manager", None) if underlying is not None else None
+            if cm is not None:
+                try:
+                    raw_candidates = cm.get_cached_candidates()
+                    if isinstance(raw_candidates, list):
+                        candidates = raw_candidates
+                except Exception as exc:
+                    logger.debug("Candidate lookup skipped in recommended_skills: %s", exc)
+
+        installed_ids = {str(c.get("id", "")).lower() for c in candidates}
+        installed_short = {cid.rsplit("/", maxsplit=1)[-1] for cid in installed_ids if cid}
+
+        featured_out = []
+        for s in entries:
+            sid_lc = s.skill_id.lower()
+            short_lc = sid_lc.rsplit("/", maxsplit=1)[-1]
+            row = s.to_dict()
+            row["installed"] = sid_lc in installed_ids or (
+                "/" in sid_lc
+                and short_lc in installed_short
+                and sid_lc.split("/", 1)[0] in TRUSTED_PACKS
+                and any(
+                    cid.startswith(f"{sid_lc.split('/', 1)[0]}/") and cid.endswith(f"/{short_lc}")
+                    for cid in installed_ids
+                )
+            )
+            featured_out.append(row)
+
+        builtin_out: list[dict[str, Any]] = []
+        if include_builtin:
+            for c in candidates:
+                cid = str(c.get("id", ""))
+                if cid.startswith("builtin/"):
+                    builtin_out.append(
+                        {
+                            "id": cid,
+                            "name": str(c.get("name", cid.rsplit("/", maxsplit=1)[-1])),
+                            "description": str(c.get("description", "")),
+                            "tags": list(c.get("tags") or []),
+                        }
+                    )
+            builtin_out.sort(key=lambda item: item["id"])
+
+        return {
+            "featured": featured_out,
+            "trusted_packs": dict(TRUSTED_PACKS),
+            "builtin_skills": builtin_out,
+            "stacks_available": registry.stacks_available(),
+            "total_featured": len(featured_out),
+            "total_builtin": len(builtin_out),
+            "install_policy": {
+                "allow_install": self.allow_install,
+                "allow_untrusted_install": self.allow_untrusted_install,
+                "global_scope_allowed": self.allowed_roots is None,
+            },
+        }
+
+    def install_skill(self, req: InstallSkillRequest) -> dict[str, Any]:
+        if not self.allow_install:
+            raise HTTPException(
+                status_code=403,
+                detail="Skill installation is disabled on this server.",
+            )
+        project_root = self.resolve_project_root(req.cwd)
+        if req.scope == "global" and self.allowed_roots is not None:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "Global skill installation is forbidden when --allowed-root is active; "
+                    "use scope='project'."
+                ),
+            )
+        pack_name, pack_url, trusted = _resolve_install_source(
+            req.source, allow_untrusted_install=self.allow_untrusted_install
+        )
+
+        with self._install_lock:
+            installer = PackInstaller(
+                strict_mode=True,
+                project_root=project_root,
+                sandbox_builds=True,
+                allow_unsafe_build=False,
+            )
+            try:
+                installed, message = installer.install_pack(
+                    pack_name,
+                    pack_url=pack_url,
+                    upgrade=req.upgrade,
+                    scope=req.scope,
+                )
+            except Exception as exc:
+                logger.warning("Gateway skill install failed for %s: %s", pack_name, exc)
+                installed = False
+                message = f"Install failed: {exc}"
+
+            if installed:
+                self._invalidate_project_routers(project_root)
+
+        return {
+            "installed": bool(installed),
+            "pack_name": pack_name,
+            "source": pack_url,
+            "trusted": trusted,
+            "scope": req.scope,
+            "message": str(message),
+            "audit_enforced": True,
+        }
+
     def stats(self) -> dict[str, Any]:
         with self._lock:
             t = self._telemetry
@@ -555,6 +764,8 @@ def create_app(
     auth_token: str | None = None,
     allowed_roots: tuple[Path, ...] | None = None,
     allowed_http_hosts: tuple[str, ...] | None = _DEFAULT_ALLOWED_HTTP_HOSTS,
+    allow_install: bool = True,
+    allow_untrusted_install: bool = False,
 ) -> FastAPI:
     """Build the FastAPI companion gateway application."""
     state = GatewayState(
@@ -563,6 +774,8 @@ def create_app(
         magpie_auto=magpie_auto,
         auth_token=auth_token if auth_token is not None else os.getenv("VIBE_SERVE_TOKEN"),
         allowed_roots=allowed_roots,
+        allow_install=allow_install,
+        allow_untrusted_install=allow_untrusted_install,
     )
     app = FastAPI(title="VibeSOP Companion Gateway", version=__version__)
     app.state.gateway = state
@@ -634,6 +847,32 @@ def create_app(
     ) -> dict[str, Any]:
         _require_auth(authorization)
         return state.verify_delivery(req)
+
+    @app.get("/v1/skills/recommended")
+    def recommended_skills_endpoint(
+        stack: str | None = Query(default=None, max_length=64),
+        category: str | None = Query(default=None, max_length=64),
+        query: str | None = Query(default=None, max_length=256),
+        cwd: str | None = Query(default=None, max_length=1024),
+        include_builtin: bool = Query(default=True),
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _require_auth(authorization)
+        return state.recommended_skills(
+            stack=stack,
+            category=category,
+            query=query,
+            cwd=cwd,
+            include_builtin=include_builtin,
+        )
+
+    @app.post("/v1/skills/install")
+    def install_skill_endpoint(
+        req: InstallSkillRequest,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _require_auth(authorization)
+        return state.install_skill(req)
 
     @app.get("/v1/stats")
     def stats_endpoint(

@@ -25,12 +25,14 @@
 - 默认严格执行回环地址守卫（仅允许 `127.0.0.1` / `localhost` / `::1`），防止环境变量注入引发 SSRF；仅在用户显式设置 `VIBE_MAGPIE_ALLOW_REMOTE=1` 时放行远端 HTTP(S) URL。
 
 ### 2. 本地伴生推理与验证服务（`vibe serve` / `vibesop.gateway.server`）
-- 新增 `vibe serve` CLI 子命令与 `vibesop.gateway.server.create_app()`（默认绑定 `127.0.0.1:3489`），对外提供 6 个最小闭环端点：
+- 新增 `vibe serve` CLI 子命令与 `vibesop.gateway.server.create_app()`（默认绑定 `127.0.0.1:3489`），对外提供 8 个最小闭环端点：
   - `GET /health`
   - `POST /v1/route`（复用规范 `LightweightRouter` + 线程安全按需缓存）
   - `POST /v1/observe`（仅接收匿名化元数据，禁止落盘原始会话正文）
   - `POST /v1/audit-skill`（复用规范 `SkillSecurityAuditor.audit_content` / `audit_skill_file_with_content`）
   - `POST /v1/verify-delivery`（复用规范 `PlanTracker` + `is_verified_success` / `is_acceptance_failure`）
+  - `GET /v1/skills/recommended`（复用规范 `FeaturedRegistry` + `TRUSTED_PACKS` + 内置核心技能与安装状态检测）
+  - `POST /v1/skills/install`（复用规范 `PackInstaller(strict_mode=True, sandbox_builds=True, allow_unsafe_build=False)`；默认仅放行可信包名，任意 GitHub HTTPS URL 须显式 `--allow-untrusted-install`，启用 `--allowed-root` 时禁止 `scope="global"`，成功后自动失效项目路由缓存）
   - `GET /v1/stats`
 - 安全护栏：
   - 默认禁止非回环绑定（除非显式 `--allow-remote` 且通过 `--token` 或 `VIBE_SERVE_TOKEN` 配置鉴权令牌）；

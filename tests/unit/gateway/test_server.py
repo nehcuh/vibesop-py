@@ -287,13 +287,163 @@ class TestCompanionGatewayEndpoints:
             "step_count": 0,
         }
 
+    def test_recommended_skills_and_audited_install_endpoints(self, tmp_path: Path) -> None:
+        from unittest.mock import patch
+
+        # Pre-seed one installed external skill under .vibe/skills to verify installed detection
+        installed_dir = tmp_path / ".vibe" / "skills" / "mattpocock" / "tdd"
+        installed_dir.mkdir(parents=True)
+        (installed_dir / "SKILL.md").write_text(
+            "---\nid: mattpocock/tdd\nname: tdd\ndescription: TDD skill\n---\nUse TDD.\n",
+            encoding="utf-8",
+        )
+
+        app = create_app(
+            default_project_root=tmp_path,
+            allow_ai_triage=False,
+            magpie_auto=False,
+            auth_token="install-secret",
+            allowed_roots=(tmp_path,),
+            allow_install=True,
+            allow_untrusted_install=False,
+        )
+        client = TestClient(app)
+        headers = {"Authorization": "Bearer install-secret"}
+
+        # Auth required on both endpoints
+        assert client.get("/v1/skills/recommended").status_code == 401
+        assert client.post("/v1/skills/install", json={"source": "mattpocock"}).status_code == 401
+
+        # Recommended skills returns curated 14 + trusted packs + builtin skills + installed badge
+        r_rec = client.get("/v1/skills/recommended", headers=headers)
+        assert r_rec.status_code == 200
+        rec = r_rec.json()
+        assert rec["total_featured"] == 14
+        assert "mattpocock" in rec["trusted_packs"]
+        assert "superpowers" in rec["trusted_packs"]
+        assert rec["total_builtin"] >= 20
+        assert rec["install_policy"] == {
+            "allow_install": True,
+            "allow_untrusted_install": False,
+            "global_scope_allowed": False,
+        }
+        tdd_entry = next(s for s in rec["featured"] if s["skill_id"] == "mattpocock/tdd")
+        assert tdd_entry["installed"] is True
+
+        # Stack + keyword filtering works
+        r_py = client.get("/v1/skills/recommended?stack=python&query=tdd", headers=headers)
+        assert r_py.status_code == 200
+        py_ids = {s["skill_id"] for s in r_py.json()["featured"]}
+        assert "mattpocock/tdd" in py_ids
+        assert "superpowers/test-driven-development" in py_ids
+
+        # Forbidden install sources (local paths, file://, http://, ssh://, traversal) -> 400
+        for bad_source in (
+            "file:///etc/passwd",
+            "http://127.0.0.1:8080/repo",
+            "ssh://git@github.com/a/b",
+            "https://github.com/acme/..",
+            "/tmp/local-pack",
+            "unknown-pack",
+        ):
+            r_bad = client.post(
+                "/v1/skills/install",
+                json={"source": bad_source, "scope": "project"},
+                headers=headers,
+            )
+            assert r_bad.status_code == 400, (
+                f"expected 400 for {bad_source}, got {r_bad.status_code}"
+            )
+
+        # Untrusted GitHub HTTPS URL blocked by default (403)
+        r_untrusted = client.post(
+            "/v1/skills/install",
+            json={"source": "https://github.com/acme/custom-skills", "scope": "project"},
+            headers=headers,
+        )
+        assert r_untrusted.status_code == 403
+
+        # Global scope forbidden when allowed_roots is active (403)
+        r_global = client.post(
+            "/v1/skills/install",
+            json={"source": "mattpocock", "scope": "global"},
+            headers=headers,
+        )
+        assert r_global.status_code == 403
+
+        # Trusted pack delegates to canonical PackInstaller(strict_mode=True, allow_unsafe_build=False)
+        captured_init: dict[str, object] = {}
+        captured_call: dict[str, object] = {}
+
+        class _FakeInstaller:
+            def __init__(self, **kwargs: object) -> None:
+                captured_init.update(kwargs)
+
+            def install_pack(self, pack_name: str, **kwargs: object) -> tuple[bool, str]:
+                captured_call["pack_name"] = pack_name
+                captured_call.update(kwargs)
+                return True, "Installed 14 skills safely"
+
+        with patch("vibesop.gateway.server.PackInstaller", _FakeInstaller):
+            r_ok = client.post(
+                "/v1/skills/install",
+                json={"source": "mattpocock", "scope": "project"},
+                headers=headers,
+            )
+        assert r_ok.status_code == 200
+        ok_body = r_ok.json()
+        assert ok_body["installed"] is True
+        assert ok_body["pack_name"] == "mattpocock"
+        assert ok_body["trusted"] is True
+        assert ok_body["audit_enforced"] is True
+        assert captured_init["strict_mode"] is True
+        assert captured_init["sandbox_builds"] is True
+        assert captured_init["allow_unsafe_build"] is False
+        assert captured_call["scope"] == "project"
+        # Pooled router cache for project_root was invalidated after install
+        assert (tmp_path.resolve(), False) not in app.state.gateway._routers
+
+        # Server with allow_untrusted_install=True allows valid https://github.com/<owner>/<repo>
+        app_untrusted = create_app(
+            default_project_root=tmp_path,
+            allow_ai_triage=False,
+            magpie_auto=False,
+            allow_install=True,
+            allow_untrusted_install=True,
+        )
+        with patch("vibesop.gateway.server.PackInstaller", _FakeInstaller):
+            r_gh = TestClient(app_untrusted).post(
+                "/v1/skills/install",
+                json={"source": "https://github.com/acme/my-skills.git", "scope": "project"},
+            )
+        assert r_gh.status_code == 200
+        assert r_gh.json()["installed"] is True
+        assert r_gh.json()["pack_name"] == "my-skills"
+        assert r_gh.json()["trusted"] is False
+
+        # Server with allow_install=False rejects all installs with 403
+        app_disabled = create_app(
+            default_project_root=tmp_path,
+            allow_ai_triage=False,
+            magpie_auto=False,
+            allow_install=False,
+        )
+        assert (
+            TestClient(app_disabled)
+            .post("/v1/skills/install", json={"source": "mattpocock"})
+            .status_code
+            == 403
+        )
+
     def test_cli_serve_help_registered(self) -> None:
         from typer.testing import CliRunner
 
         from vibesop.cli.main import app as cli_app
 
-        result = CliRunner().invoke(cli_app, ["serve", "--help"])
+        result = CliRunner().invoke(cli_app, ["serve", "--help"], env={"COLUMNS": "160"})
         assert result.exit_code == 0
         assert DEFAULT_HOST in result.stdout
         assert "--port" in result.stdout
         assert "--allowed-root" in result.stdout
+        assert "--allow-install" in result.stdout
+        assert "--allow-untrusted-install" in result.stdout

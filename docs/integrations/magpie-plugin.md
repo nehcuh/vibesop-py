@@ -59,6 +59,7 @@ vibe serve --allow-ai-triage
 | `maxBytes` | `3200` | 注入 `<vibesop-skill-routing>` 块的 UTF-8 字节上限（服务端限幅 `[256, 12000]`） |
 | `allowAiTriage` | `false` | 请求伴生服务启用 AI Triage（受服务端 `--allow-ai-triage` 上限约束） |
 | `localFallback` | `true` | 伴生服务不可达时自动降级到纯 JS `local-engine.mjs` |
+| `skillDirs` | `[]` | 自定义额外本地外部技能目录列表（最多 16 个，支持 `~/`，仍强制 `realpathSync` 隔离、禁止抢占 `builtin/` 及离线安全审计） |
 | `observeAdoption` | `true` | 在 `onResponse` 阶段本地检测技能采纳情况并上报匿名化指标 |
 | `trustRemote` | `false` | 默认仅服务 `local` / `magpie-key` 来源，不向远端请求泄露本地工作区技能 |
 
@@ -79,15 +80,17 @@ vibe serve --allow-ai-triage
 
 ---
 
-## 4. 暴露的 MCP 工具与状态面板
+## 4. 暴露的 MCP 工具、推荐技能与外部技能安装
 
-安装 `@vibesop/vibesop` 后，Magpie 自动向智能体暴露以下 MCP 工具（`tools.mjs`）：
+安装 `@vibesop/vibesop` 后，Magpie 自动向智能体暴露以下 5 个 MCP 工具（`tools.mjs`）：
 
 - `vibesop_route_skill`：主动查询指定任务应加载的最佳技能与置信度；
 - `vibesop_audit_skill`：在加载或安装外部技能前执行 SKILL-INJECT 安全审计；
-- `vibesop_verify_delivery`：基于 `.vibe/` 执行计划与工具退出码执行确定性默认拒绝交付核验。
+- `vibesop_verify_delivery`：基于 `.vibe/` 执行计划与工具退出码执行确定性默认拒绝交付核验；
+- `vibesop_recommended_skills`：按技术栈（`python` / `typescript` / `javascript` / `go` / `rust`）、分类或关键词查询内置 14 项精选推荐技能（`FeaturedRegistry`）、4 个可信技能包与 25 项内置核心技能（伴生服务离线时自动降级为内置离线目录）；
+- `vibesop_install_skill`：通过伴生服务 `POST /v1/skills/install` 经规范 `PackInstaller`（强制 `strict_mode=True`、`sandbox_builds=True`、`allow_unsafe_build=False`）审计并安装外部技能包（默认仅允许 4 个可信包 `superpowers` / `mattpocock` / `omx` / `gstack`，且默认安装至项目级 `.vibe/skills/`；如需允许任意 `https://github.com/<owner>/<repo>`，须在启动 `vibe serve` 时显式传入 `--allow-untrusted-install`；如需彻底关闭 HTTP 安装端点，传入 `--no-allow-install`）。
 
-Magpie 侧栏同时提供 **VibeSOP 技能路由** 面板（`page/index.html`），通过 `window.magpie.service` 桥接查询实时健康状态、缓存命中率、已路由次数与节省 Token 估算。
+Magpie 侧栏同时提供 **VibeSOP 技能路由** 面板（`page/index.html`），通过 `window.magpie.service` 桥接查询实时健康状态、缓存命中率、已路由次数与节省 Token 估算，并内置 **推荐技能浏览器与一键审计安装** 界面（离线时仍可浏览 14 项精选目录，启动 `vibe serve` 后自动显示已安装徽标并激活一键审计安装）。
 
 ---
 

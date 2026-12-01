@@ -30,6 +30,7 @@ const DEFAULT_BACKOFF_MS = 30000;
 const MAX_SESSIONS = 512;
 const SESSION_TTL_MS = 30 * 60 * 1000;
 const MAX_QUERY_CHARS = 16000;
+const MAX_EXTRA_SKILL_DIRS = 16;
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 
 const sessionCache = new Map();
@@ -55,6 +56,21 @@ function clampNumber(val, min, max, fallback) {
   const num = Number(val);
   if (!Number.isFinite(num)) return fallback;
   return Math.max(min, Math.min(max, num));
+}
+
+function sanitizeSkillDirs(rawDirs) {
+  if (!Array.isArray(rawDirs)) return [];
+  const cleaned = [];
+  const seen = new Set();
+  for (const item of rawDirs) {
+    if (cleaned.length >= MAX_EXTRA_SKILL_DIRS) break;
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || trimmed.includes('\0') || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    cleaned.push(trimmed);
+  }
+  return cleaned;
 }
 
 export function resolveOptions(raw = {}) {
@@ -85,6 +101,7 @@ export function resolveOptions(raw = {}) {
     observeAdoption: opts.observeAdoption !== false,
     trustRemote: opts.trustRemote === true,
     localFallback: opts.localFallback !== false,
+    skillDirs: sanitizeSkillDirs(opts.skillDirs),
   };
 }
 
@@ -242,6 +259,7 @@ export async function onRequest(body, ctx) {
       routeResult = await _localFallbackFn({
         query,
         cwd: typeof ctx?.cwd === 'string' ? ctx.cwd : '',
+        extraSkillDirs: opts.skillDirs,
         kind: isSubagent ? 'subagent' : '',
         minConfidence,
         maxBytes: opts.maxBytes,

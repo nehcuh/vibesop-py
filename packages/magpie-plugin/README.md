@@ -10,10 +10,12 @@ Magpie gateway plugin for **VibeSOP** — dynamic task-to-skill routing, sub-age
    - **Local Trust Boundary**: serves only `local` and `magpie-key` origins by default and enforces loopback-only daemon URLs with `redirect: 'error'`.
    - **Privacy-First Adoption Telemetry**: `onResponse` checks locally whether the routed skill was read/referenced and reports structured counters only (zero raw prompts/replies).
 2. **MCP Plugin Tools (`main` → `tools.mjs`, served at `/mcp/magpie/tools`)**
-   - Package short name `vibesop` exposes: `vibesop_route_skill`, `vibesop_audit_skill`, `vibesop_verify_delivery`.
+   - Package short name `vibesop` exposes: `vibesop_route_skill`, `vibesop_audit_skill`, `vibesop_verify_delivery`, `vibesop_recommended_skills`, and `vibesop_install_skill`.
    - Configure daemon endpoint via `VIBE_SERVE_URL` (default `http://127.0.0.1:3489`) and optional `VIBE_SERVE_TOKEN`.
 3. **Native Magpie Page (`magpie.page` → `page/index.html`, `magpie.page.service`)**
-   - Connects via Magpie's bridged `window.magpie.service` proxy (`port: 3489`), displaying live routing hit rate, estimated input tokens saved, sub-agent stats, cache hit rate, adoption rate, and blocked unsafe skill counts.
+   - Connects via Magpie's bridged `window.magpie.service` proxy (`port: 3489`), displaying live routing hit rate, estimated input tokens saved, sub-agent stats, cache hit rate, adoption rate, blocked unsafe skill counts, built-in curated recommended skills catalog (`page/featured-catalog.mjs`), and audited external pack installation.
+4. **Custom Local External Skill Roots (`magpie.options.skillDirs`)**
+   - Configure extra local skill directories via plugin option `skillDirs` (up to 16 paths, `~/` supported) with full realpath symlink containment, `builtin/` namespace reservation, and offline safety auditing.
 
 ## Quick Start
 
