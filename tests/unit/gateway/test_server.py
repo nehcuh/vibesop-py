@@ -72,12 +72,30 @@ class TestCompanionGatewayEndpoints:
             == 401
         )
 
-        # DNS rebinding: foreign Host header is rejected with 403
+        # DNS rebinding: foreign or empty Host header is rejected with 403
         r_rebind = client.get(
             "/health",
             headers={"Host": "evil.attacker.example:3489"},
         )
         assert r_rebind.status_code == 403
+        r_empty_host = client.get("/health", headers={"Host": ""})
+        assert r_empty_host.status_code == 403
+
+        # Claude Code P1: omitting or blanking cwd cannot bypass allowed_roots
+        allowed_only = tmp_path / "allowed"
+        allowed_only.mkdir()
+        app_confined = create_app(
+            default_project_root=tmp_path,
+            magpie_auto=False,
+            auth_token="",
+            allowed_roots=(allowed_only,),
+        )
+        client_confined = TestClient(app_confined)
+        assert client_confined.post("/v1/route", json={"query": "hello"}).status_code == 403
+        assert (
+            client_confined.post("/v1/route", json={"query": "hello", "cwd": "   "}).status_code
+            == 403
+        )
 
     def test_route_subagent_thresholds_ceiling_cached_candidates_and_audit_block(
         self, tmp_path: Path

@@ -233,14 +233,15 @@ class GatewayState:
 
     def resolve_project_root(self, cwd: str | None) -> Path:
         """Resolve and validate *cwd*, rejecting null bytes, non-dirs, and out-of-bounds roots."""
-        if not cwd or not cwd.strip():
-            return self.default_project_root
-        if "\x00" in cwd:
-            raise HTTPException(status_code=400, detail="Invalid cwd path")
-        try:
-            candidate = Path(cwd).expanduser().resolve()
-        except OSError as exc:
-            raise HTTPException(status_code=400, detail=f"Invalid cwd path: {exc}") from exc
+        if cwd is not None and cwd.strip():
+            if "\x00" in cwd:
+                raise HTTPException(status_code=400, detail="Invalid cwd path")
+            try:
+                candidate = Path(cwd).expanduser().resolve()
+            except OSError as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid cwd path: {exc}") from exc
+        else:
+            candidate = self.default_project_root
 
         if self.allowed_roots is not None and not any(
             candidate.is_relative_to(root) for root in self.allowed_roots
@@ -577,10 +578,10 @@ def create_app(
         if allowed_hosts_set is not None:
             host_header = request.headers.get("host", "")
             hostname = _extract_host_without_port(host_header)
-            if hostname and hostname not in allowed_hosts_set:
+            if not hostname or hostname not in allowed_hosts_set:
                 return JSONResponse(
                     status_code=403,
-                    content={"detail": f"Forbidden Host header: {hostname}"},
+                    content={"detail": f"Forbidden Host header: {hostname or '<missing>'}"},
                 )
         return await call_next(request)
 
