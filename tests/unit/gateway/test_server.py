@@ -486,14 +486,24 @@ class TestCompanionGatewayEndpoints:
         )
 
     def test_cli_serve_help_registered(self) -> None:
+        import typer
         from typer.testing import CliRunner
 
         from vibesop.cli.main import app as cli_app
 
-        result = CliRunner().invoke(cli_app, ["serve", "--help"], env={"COLUMNS": "160"})
+        result = CliRunner().invoke(cli_app, ["serve", "--help"], env={"NO_COLOR": "1"})
         assert result.exit_code == 0
         assert DEFAULT_HOST in result.stdout
-        assert "--port" in result.stdout
-        assert "--allowed-root" in result.stdout
-        assert "--allow-install" in result.stdout
-        assert "--allow-untrusted-install" in result.stdout
+
+        group = typer.main.get_command(cli_app)
+        commands = getattr(group, "commands", {})
+        serve_cmd = commands.get("serve")
+        assert serve_cmd is not None
+        opts = {opt for p in serve_cmd.params for opt in (*p.opts, *p.secondary_opts)}
+        assert {
+            "--port",
+            "--allowed-root",
+            "--allow-install",
+            "--no-allow-install",
+            "--allow-untrusted-install",
+        }.issubset(opts)
