@@ -44,7 +44,7 @@
 ### 3. 官方规范 Magpie 插件包（`packages/magpie-plugin/`，包名 `@vibesop/vibesop`）
 - **Gateway Hooks（`vibesop.hooks.mjs` + `protocol.mjs`）**：
   - 覆盖 `anthropic`、`chat`、`responses`（字符串与数组）、`gemini` 四大协议；
-  - **Prompt-Cache-Safe 契约**：永不修改 `system`、`tools`、`tool_choice`、`model`、`stream` 或任何历史轮次；仅在请求末尾为含文本的终端用户轮次时，向末尾追加 `<vibesop-skill-routing>` 块；遇到 `tool_result` / `functionResponse` / `function_call_output` 续传轮次一律跳过；
+  - **Prompt-Cache-Safe + Sticky Deterministic Replay 契约**：永不修改 `system`、`tools`、`tool_choice`、`model`、`stream` 或任何未路由的历史轮次；仅在请求末尾为含文本的终端用户轮次时执行路由并追加 `<vibesop-skill-routing>` 块；同时在会话内存锚点池（有界 LRU，按 `(protocol, cwd, index, sha256(cleanText))` 隔离并行子智能体）中缓存已注入块，后续 Turn 2..N（含 `tool_result` / `functionResponse` / `function_call_output` 续传与 Turn 1 重试）经哈希校验后字节级一致重放（可通过 `stickyReplay: false` 关闭），保证 `system + tools + M0 + skill` 全程 KV Cache 100% 命中且防止 Sub-Agent 多轮工具循环中 SOP 消失；
   - 严格限制信任边界：默认仅对 `ctx.origin ∈ {"local", "magpie-key"}` 生效；对非回环 URL 与 HTTP 重定向（`redirect: "error"`）拒绝请求；对守护进程异常自动退避（backoff）。
 - **纯 JS 零 Python 本地快速路径（`local-engine.mjs`）**：
   - 当 `vibe serve` 未启动或处于退避窗口时自动接管，零第三方依赖（冷/热查询均 `<10ms`）；

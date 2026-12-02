@@ -1327,6 +1327,7 @@ class TestMagpieGatewayAndPluginInvariants:
         assert options.get("minConfidenceMain") == 0.72
         assert options.get("minConfidenceSubagent") == 0.6
         assert options.get("localFallback") is True
+        assert options.get("stickyReplay") is True
         assert options.get("trustRemote") is False
         assert options.get("skillDirs") == []
 

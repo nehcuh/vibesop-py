@@ -5,7 +5,7 @@ Magpie gateway plugin for **VibeSOP** — dynamic task-to-skill routing, sub-age
 ## Capabilities
 
 1. **Async Gateway Hook (`magpie.hooks` → `vibesop.hooks.mjs`)**
-   - **Prompt-Cache-Safe**: appends `<vibesop-skill-routing>` strictly to a terminal text-bearing user turn across `anthropic`, `chat`, `responses`, and `gemini` protocols — never mutating `system`, `instructions`, `tools`, `model`, `stream`, `tool_result`-only continuations, or historical turns.
+   - **Prompt-Cache-Safe + Sticky Deterministic Replay**: appends `<vibesop-skill-routing>` strictly to fresh terminal text-bearing user turns across `anthropic`, `chat`, `responses`, and `gemini` protocols — never mutating `system`, `instructions`, `tools`, `model`, `stream`, or unrouted history — and deterministically replays byte-identical skill blocks on Turn 2..N (`tool_result` continuations & Turn-1 retries) verified by `(protocol, cwd, index, sha256(cleanText))` so KV Prompt Cache prefixes remain 100% byte-identical and sub-agents never lose SOP context mid-loop (`stickyReplay: true` by default).
    - **Sub-Agent Aware**: uses Magpie's header-derived `ctx.kind === "subagent"` to apply focused SOP thresholds for sub-agents while keeping main-session routing restrained (supports `subagentOnly: true`).
    - **Local Trust Boundary**: serves only `local` and `magpie-key` origins by default and enforces loopback-only daemon URLs with `redirect: 'error'`.
    - **Privacy-First Adoption Telemetry**: `onResponse` checks locally whether the routed skill was read/referenced and reports structured counters only (zero raw prompts/replies).

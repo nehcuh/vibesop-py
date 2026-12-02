@@ -18,26 +18,29 @@
 import { createHash } from 'node:crypto';
 import { resetLocalEngineCaches, routeLocally } from './local-engine.mjs';
 import {
-  appendToLatestUserTurn,
+  appendToUserTurnAt,
   detectSkillAdoption,
   findLatestUserTurn,
   formatSkillInjectionBlock,
+  inspectUserTurnAt,
 } from './protocol.mjs';
 
 const DEFAULT_PORT = 3489;
 const DEFAULT_TIMEOUT_MS = 1200;
 const DEFAULT_BACKOFF_MS = 30000;
-const MAX_SESSIONS = 512;
+const MAX_SESSIONS = 256;
+const MAX_ANCHORS_PER_SESSION = 16;
 const SESSION_TTL_MS = 30 * 60 * 1000;
 const MAX_QUERY_CHARS = 16000;
 const MAX_EXTRA_SKILL_DIRS = 16;
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 
-const sessionCache = new Map();
+// Map<sessionKey, Map<anchorKey, { protocol, cwd, index, textHash, skillId, skillFile, injectionBlock, ts }>>
+const sessionAnchors = new Map();
 const daemonBackoffUntil = new Map();
 
 export function resetState() {
-  sessionCache.clear();
+  sessionAnchors.clear();
   daemonBackoffUntil.clear();
   resetLocalEngineCaches();
 }
@@ -101,6 +104,7 @@ export function resolveOptions(raw = {}) {
     observeAdoption: opts.observeAdoption !== false,
     trustRemote: opts.trustRemote === true,
     localFallback: opts.localFallback !== false,
+    stickyReplay: opts.stickyReplay !== false,
     skillDirs: sanitizeSkillDirs(opts.skillDirs),
   };
 }
@@ -110,22 +114,45 @@ function isTrustedOrigin(ctx, opts) {
   return ctx?.origin === 'local' || ctx?.origin === 'magpie-key';
 }
 
-function getSessionEntry(key) {
-  const entry = sessionCache.get(key);
-  if (!entry) return null;
-  if (Date.now() - entry.ts > SESSION_TTL_MS) {
-    sessionCache.delete(key);
-    return null;
-  }
-  return entry;
+function hashTurnText(cleanText) {
+  return createHash('sha256').update(String(cleanText || '')).digest('hex').slice(0, 24);
 }
 
-function retainSession(key, value) {
-  sessionCache.delete(key);
-  sessionCache.set(key, value);
-  while (sessionCache.size > MAX_SESSIONS) {
-    const oldest = sessionCache.keys().next().value;
-    sessionCache.delete(oldest);
+function getActiveSessionAnchors(sessionKey) {
+  const map = sessionAnchors.get(sessionKey);
+  if (!map) return null;
+  const now = Date.now();
+  for (const [k, anchor] of map) {
+    if (now - anchor.ts > SESSION_TTL_MS) {
+      map.delete(k);
+    }
+  }
+  if (map.size === 0) {
+    sessionAnchors.delete(sessionKey);
+    return null;
+  }
+  // Refresh session LRU position
+  sessionAnchors.delete(sessionKey);
+  sessionAnchors.set(sessionKey, map);
+  return map;
+}
+
+function retainSessionAnchor(sessionKey, anchor) {
+  let map = getActiveSessionAnchors(sessionKey);
+  if (!map) {
+    map = new Map();
+    sessionAnchors.set(sessionKey, map);
+  }
+  const anchorKey = `${anchor.protocol}|${anchor.cwd}|${anchor.index}|${anchor.textHash}`;
+  map.delete(anchorKey);
+  map.set(anchorKey, anchor);
+  while (map.size > MAX_ANCHORS_PER_SESSION) {
+    const oldestKey = map.keys().next().value;
+    map.delete(oldestKey);
+  }
+  while (sessionAnchors.size > MAX_SESSIONS) {
+    const oldestSession = sessionAnchors.keys().next().value;
+    sessionAnchors.delete(oldestSession);
   }
 }
 
@@ -144,13 +171,6 @@ function composeSignal(parentSignal, timeoutMs) {
     return AbortSignal.any([parentSignal, timeoutSignal]);
   }
   return timeoutSignal;
-}
-
-function turnFingerprint(session, cwd, query) {
-  return createHash('sha256')
-    .update(JSON.stringify([session || '', cwd || '', query]))
-    .digest('hex')
-    .slice(0, 16);
 }
 
 function isBackedOff(daemonUrl) {
@@ -220,95 +240,155 @@ export async function onRequest(body, ctx) {
   if (opts.subagentOnly && !isSubagent) return undefined;
 
   const protocol = String(ctx?.protocol || 'chat').toLowerCase();
-  const latest = findLatestUserTurn(body, protocol);
-  if (!latest || latest.hasOwnBlock) return undefined;
-
-  const rawQuery =
-    typeof ctx?.query === 'string' && ctx.query.trim()
-      ? ctx.query.trim()
-      : latest.cleanText;
-  const query = rawQuery.slice(0, MAX_QUERY_CHARS).trim();
-  if (!query) return undefined;
-
+  const normalizedCwd = typeof ctx?.cwd === 'string' && ctx.cwd.trim() ? ctx.cwd.trim() : '';
   const sessionKey = ctx?.session ? `${ctx.session}:${ctx.kind || 'main'}` : '';
-  const fp = turnFingerprint(sessionKey, ctx?.cwd, query);
-  const prior = sessionKey ? getSessionEntry(sessionKey) : null;
 
-  const minConfidence = isSubagent ? opts.minConfidenceSubagent : opts.minConfidenceMain;
-  const routeStartedAt = Date.now();
+  let workingBody = body;
+  let replayedCount = 0;
+  let replayedBytes = 0;
+  let lastReplayedAnchor = null;
 
-  let routeResult = await callDaemonRoute(
-    opts,
-    {
-      query,
-      cwd: typeof ctx?.cwd === 'string' && ctx.cwd.trim() ? ctx.cwd.trim() : null,
-      agent: String(ctx?.agent || ''),
-      kind: isSubagent ? 'subagent' : '',
-      session: String(ctx?.session || ''),
-      allow_ai_triage: opts.allowAiTriage,
-      min_confidence: minConfidence,
-      max_bytes: opts.maxBytes,
-    },
-    ctx?.signal,
-  );
-  const routeLatencyMs = Math.max(0, Date.now() - routeStartedAt);
-
-  let usedLocalFallback = false;
-  if (!routeResult && opts.localFallback && _localFallbackFn) {
-    try {
-      routeResult = await _localFallbackFn({
-        query,
-        cwd: typeof ctx?.cwd === 'string' ? ctx.cwd : '',
-        extraSkillDirs: opts.skillDirs,
-        kind: isSubagent ? 'subagent' : '',
-        minConfidence,
-        maxBytes: opts.maxBytes,
-      });
-      usedLocalFallback = Boolean(routeResult);
-    } catch {
-      routeResult = null;
+  // Step A: Sticky Deterministic Replay — re-attach byte-identical skill blocks onto
+  // previously routed turns of this session so upstream Prompt Cache prefixes stay 100%
+  // consistent across Turn 1 -> Turn 2 (tool_result) -> Turn N and Turn 1 retries.
+  if (opts.stickyReplay && sessionKey) {
+    const anchors = getActiveSessionAnchors(sessionKey);
+    if (anchors) {
+      const now = Date.now();
+      for (const anchor of anchors.values()) {
+        if (anchor.protocol !== protocol || anchor.cwd !== normalizedCwd) continue;
+        const existingTurn = inspectUserTurnAt(workingBody, protocol, anchor.index);
+        if (!existingTurn || existingTurn.hasOwnBlock) continue;
+        if (hashTurnText(existingTurn.cleanText) !== anchor.textHash) continue;
+        const replayed = appendToUserTurnAt(
+          workingBody,
+          protocol,
+          anchor.index,
+          anchor.injectionBlock,
+        );
+        if (replayed) {
+          workingBody = replayed;
+          anchor.ts = now;
+          replayedCount += 1;
+          replayedBytes += Buffer.byteLength(anchor.injectionBlock, 'utf8');
+          lastReplayedAnchor = anchor;
+        }
+      }
     }
   }
 
-  if (!routeResult || !routeResult.matched || !routeResult.skill_id) {
-    return undefined;
-  }
+  // Step B: Route ONLY if the terminal message is a fresh, uninjected text-bearing user turn.
+  const latest = findLatestUserTurn(workingBody, protocol);
+  let freshlyMutated = false;
 
-  if (prior && prior.skillId === routeResult.skill_id && prior.fp === fp) {
-    return undefined;
-  }
+  if (latest && !latest.hasOwnBlock) {
+    const rawQuery =
+      typeof ctx?.query === 'string' && ctx.query.trim()
+        ? ctx.query.trim()
+        : latest.cleanText;
+    const query = rawQuery.slice(0, MAX_QUERY_CHARS).trim();
 
-  const injectionBlock = formatSkillInjectionBlock(routeResult, opts.maxBytes);
-  if (!injectionBlock) return undefined;
+    if (query) {
+      const minConfidence = isSubagent ? opts.minConfidenceSubagent : opts.minConfidenceMain;
+      const routeStartedAt = Date.now();
 
-  const mutated = appendToLatestUserTurn(body, protocol, injectionBlock);
-  if (!mutated) return undefined;
+      let routeResult = await callDaemonRoute(
+        opts,
+        {
+          query,
+          cwd: normalizedCwd || null,
+          agent: String(ctx?.agent || ''),
+          kind: isSubagent ? 'subagent' : '',
+          session: String(ctx?.session || ''),
+          allow_ai_triage: opts.allowAiTriage,
+          min_confidence: minConfidence,
+          max_bytes: opts.maxBytes,
+        },
+        ctx?.signal,
+      );
+      const routeLatencyMs = Math.max(0, Date.now() - routeStartedAt);
 
-  if (sessionKey) {
-    retainSession(sessionKey, {
-      skillId: routeResult.skill_id,
-      fp,
-      ts: Date.now(),
-    });
-  }
+      let usedLocalFallback = false;
+      if (!routeResult && opts.localFallback && _localFallbackFn) {
+        try {
+          routeResult = await _localFallbackFn({
+            query,
+            cwd: normalizedCwd,
+            extraSkillDirs: opts.skillDirs,
+            kind: isSubagent ? 'subagent' : '',
+            minConfidence,
+            maxBytes: opts.maxBytes,
+          });
+          usedLocalFallback = Boolean(routeResult);
+        } catch {
+          routeResult = null;
+        }
+      }
 
-  if (ctx && typeof ctx === 'object') {
-    // Mutate ctx.state in place so host-held object references remain linked
-    if (!ctx.state || typeof ctx.state !== 'object') {
-      ctx.state = {};
+      if (routeResult && routeResult.matched && routeResult.skill_id) {
+        const injectionBlock = formatSkillInjectionBlock(routeResult, opts.maxBytes);
+        if (injectionBlock) {
+          const mutated = appendToUserTurnAt(workingBody, protocol, latest.index, injectionBlock);
+          if (mutated) {
+            workingBody = mutated;
+            freshlyMutated = true;
+
+            if (opts.stickyReplay && sessionKey) {
+              retainSessionAnchor(sessionKey, {
+                protocol,
+                cwd: normalizedCwd,
+                index: latest.index,
+                textHash: hashTurnText(latest.cleanText),
+                skillId: routeResult.skill_id,
+                skillFile: routeResult.skill_file || '',
+                injectionBlock,
+                ts: Date.now(),
+              });
+            }
+
+            if (ctx && typeof ctx === 'object') {
+              if (!ctx.state || typeof ctx.state !== 'object') {
+                ctx.state = {};
+              }
+              ctx.state.vibesop = {
+                skillId: routeResult.skill_id,
+                skillFile: routeResult.skill_file || '',
+                routeLatencyMs,
+                usedLocalFallback,
+                replayed: false,
+                replayedCount,
+              };
+              if (typeof ctx.report === 'function') {
+                ctx.report('vibesop_routed', Buffer.byteLength(injectionBlock, 'utf8'));
+              }
+            }
+          }
+        }
+      }
     }
-    ctx.state.vibesop = {
-      skillId: routeResult.skill_id,
-      skillFile: routeResult.skill_file || '',
-      routeLatencyMs,
-      usedLocalFallback,
-    };
-    if (typeof ctx.report === 'function') {
-      ctx.report('vibesop_routed', Buffer.byteLength(injectionBlock, 'utf8'));
-    }
   }
 
-  return mutated;
+  if (!freshlyMutated && replayedCount > 0) {
+    if (ctx && typeof ctx === 'object') {
+      if (!ctx.state || typeof ctx.state !== 'object') {
+        ctx.state = {};
+      }
+      ctx.state.vibesop = {
+        skillId: lastReplayedAnchor.skillId,
+        skillFile: lastReplayedAnchor.skillFile,
+        routeLatencyMs: 0,
+        usedLocalFallback: false,
+        replayed: true,
+        replayedCount,
+      };
+      if (typeof ctx.report === 'function') {
+        ctx.report('vibesop_replayed', replayedBytes);
+      }
+    }
+    return workingBody;
+  }
+
+  return freshlyMutated ? workingBody : undefined;
 }
 
 export async function onResponse(reply, ctx) {
@@ -318,7 +398,8 @@ export async function onResponse(reply, ctx) {
   if (!isLoopbackUrl(opts.daemonUrl)) return;
 
   const meta = ctx?.state?.vibesop;
-  if (!meta || !meta.skillId || meta.usedLocalFallback) return;
+  // Skip telemetry on replay-only turns so multi-turn tool loops don't inflate observation counters
+  if (!meta || !meta.skillId || meta.usedLocalFallback || meta.replayed) return;
   if (isBackedOff(opts.daemonUrl)) return;
 
   const protocol = String(ctx?.protocol || 'chat').toLowerCase();

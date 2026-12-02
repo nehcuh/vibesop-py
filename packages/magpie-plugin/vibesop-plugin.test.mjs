@@ -621,6 +621,278 @@ test('custom skillDirs option routes external local skills in offline fallback a
   }
 });
 
+test('sticky deterministic replay keeps Prompt Cache prefix byte-identical across Turn 1 -> Turn 2 (tool_result) -> Turn 3 in all 4 protocols', async () => {
+  resetState();
+  let routeCalls = 0;
+  let observeCalls = 0;
+
+  const daemon = await startMockDaemon(async (req, body) => {
+    if (req.url === '/v1/route') {
+      routeCalls += 1;
+      return {
+        status: 200,
+        json: {
+          matched: true,
+          skill_id: 'builtin/systematic-debugging',
+          skill_file: '/repo/core/skills/systematic-debugging/SKILL.md',
+          confidence: 0.91,
+          layer: 'keyword',
+          excerpt: 'Reproduce -> isolate -> verify with a regression test.',
+        },
+      };
+    }
+    if (req.url === '/v1/observe') {
+      observeCalls += 1;
+      return { status: 200, json: { recorded: true } };
+    }
+    return { status: 404, json: {} };
+  });
+
+  try {
+    const baseOpts = { daemonUrl: daemon.url, stickyReplay: true };
+
+    // 1. Anthropic: Turn 1 -> Turn 2 (tool_result) -> Turn 3 (tool_result) -> Turn 1 retry
+    const anthTurn1 = {
+      model: 'claude-sonnet-4-5',
+      system: [{ type: 'text', text: 'SYS', cache_control: { type: 'ephemeral' } }],
+      tools: [{ name: 'Read' }],
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'debug race condition in cache.py' }] }],
+    };
+    const anthCtx1 = {
+      protocol: 'anthropic',
+      origin: 'local',
+      kind: 'subagent',
+      session: 'sticky-anth',
+      cwd: '/repo',
+      state: {},
+      options: baseOpts,
+    };
+    const anthOut1 = await onRequest(anthTurn1, anthCtx1);
+    assert.ok(anthOut1);
+    assert.equal(routeCalls, 1);
+    assert.equal(anthCtx1.state.vibesop.replayed, false);
+    await onResponse({ content: [{ type: 'text', text: 'reading systematic-debugging' }] }, anthCtx1);
+    assert.equal(observeCalls, 1);
+
+    // Client sends Turn 2 WITHOUT the gateway-injected block in messages[0]
+    const anthTurn2 = {
+      ...anthTurn1,
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: 'debug race condition in cache.py' }] },
+        { role: 'assistant', content: [{ type: 'tool_use', id: 'tu_1', name: 'Read', input: {} }] },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_1', content: 'ok' }] },
+      ],
+    };
+    const anthCtx2 = { ...anthCtx1, state: {} };
+    const anthOut2 = await onRequest(anthTurn2, anthCtx2);
+    assert.ok(anthOut2, 'Turn 2 must replay byte-identical skill block into messages[0]');
+    assert.equal(routeCalls, 1, 'Turn 2 replay must NOT make a daemon /v1/route call');
+    assert.equal(anthCtx2.state.vibesop.replayed, true);
+    assert.deepEqual(
+      anthOut2.messages[0],
+      anthOut1.messages[0],
+      'messages[0] MUST be byte-identical between Turn 1 and Turn 2 for 100% KV cache hit',
+    );
+    assert.deepEqual(anthOut2.messages[2], anthTurn2.messages[2], 'tool_result turn stays untouched');
+    // onResponse on replay-only turn must NOT inflate /v1/observe counters
+    await onResponse({ content: [{ type: 'text', text: 'fixed' }] }, anthCtx2);
+    assert.equal(observeCalls, 1, 'replay-only turn must not double-count /v1/observe');
+
+    // Turn 1 retry (e.g. after 429): replays immediately with 0 extra daemon calls
+    const anthRetryCtx = { ...anthCtx1, state: {} };
+    const anthRetryOut = await onRequest(anthTurn1, anthRetryCtx);
+    assert.deepEqual(anthRetryOut.messages[0], anthOut1.messages[0]);
+    assert.equal(routeCalls, 1);
+
+    // 2. OpenAI Chat: Turn 1 -> Turn 2 (tool role)
+    const chatT1 = {
+      model: 'gpt-4.1',
+      messages: [
+        { role: 'system', content: 'SYS' },
+        { role: 'user', content: 'debug cache lock' },
+      ],
+    };
+    const chatCtx = {
+      protocol: 'chat',
+      origin: 'local',
+      kind: 'subagent',
+      session: 'sticky-chat',
+      cwd: '/repo',
+      state: {},
+      options: baseOpts,
+    };
+    const chatOut1 = await onRequest(chatT1, chatCtx);
+    assert.ok(chatOut1);
+    const chatT2 = {
+      model: 'gpt-4.1',
+      messages: [
+        { role: 'system', content: 'SYS' },
+        { role: 'user', content: 'debug cache lock' },
+        { role: 'assistant', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'Read', arguments: '{}' } }] },
+        { role: 'tool', tool_call_id: 'c1', content: 'file text' },
+      ],
+    };
+    const chatOut2 = await onRequest(chatT2, { ...chatCtx, state: {} });
+    assert.deepEqual(chatOut2.messages[1], chatOut1.messages[1]);
+    assert.equal(chatOut2.messages[0].content, 'SYS');
+
+    // 3. OpenAI Responses: Turn 1 (string input) -> Turn 2 (array input with function_call_output)
+    const respCtx = {
+      protocol: 'responses',
+      origin: 'local',
+      kind: 'subagent',
+      session: 'sticky-resp',
+      cwd: '/repo',
+      state: {},
+      options: baseOpts,
+    };
+    const respOut1 = await onRequest(
+      { model: 'o4-mini', instructions: 'SYS', input: 'debug deadlock' },
+      respCtx,
+    );
+    assert.ok(respOut1);
+    const respOut2 = await onRequest(
+      {
+        model: 'o4-mini',
+        instructions: 'SYS',
+        input: [
+          { type: 'message', role: 'user', content: 'debug deadlock' },
+          { type: 'function_call_output', call_id: 'fc_1', output: 'trace' },
+        ],
+      },
+      { ...respCtx, state: {} },
+    );
+    assert.equal(respOut2.input[0].content, respOut1.input);
+
+    // 4. Gemini: Turn 1 -> Turn 2 (functionResponse)
+    const gemCtx = {
+      protocol: 'gemini',
+      origin: 'local',
+      kind: 'subagent',
+      session: 'sticky-gem',
+      cwd: '/repo',
+      state: {},
+      options: baseOpts,
+    };
+    const gemOut1 = await onRequest(
+      {
+        systemInstruction: { parts: [{ text: 'SYS' }] },
+        contents: [{ role: 'user', parts: [{ text: 'debug timeout' }] }],
+      },
+      gemCtx,
+    );
+    assert.ok(gemOut1);
+    const gemOut2 = await onRequest(
+      {
+        systemInstruction: { parts: [{ text: 'SYS' }] },
+        contents: [
+          { role: 'user', parts: [{ text: 'debug timeout' }] },
+          { role: 'model', parts: [{ functionCall: { name: 'Read', args: {} } }] },
+          { role: 'user', parts: [{ functionResponse: { name: 'Read', response: { ok: true } } }] },
+        ],
+      },
+      { ...gemCtx, state: {} },
+    );
+    assert.deepEqual(gemOut2.contents[0], gemOut1.contents[0]);
+  } finally {
+    await daemon.close();
+  }
+});
+
+test('sticky replay isolates parallel sub-agents sharing one session, skips edited history, preserves Turn 1 on casual follow-up, and respects stickyReplay:false', async () => {
+  resetState();
+  const daemon = await startMockDaemon(async (_req, body) => {
+    if (body.query.includes('auth')) {
+      return {
+        json: { matched: true, skill_id: 'builtin/code-review', confidence: 0.9, layer: 'keyword', excerpt: 'Auth review SOP' },
+      };
+    }
+    if (body.query.includes('tests')) {
+      return {
+        json: { matched: true, skill_id: 'builtin/test-generation', confidence: 0.9, layer: 'keyword', excerpt: 'Unit test SOP' },
+      };
+    }
+    return { json: { matched: false } };
+  });
+
+  try {
+    const opts = { daemonUrl: daemon.url, stickyReplay: true };
+    // Parallel sub-agent A & B share the exact same parent session + kind='subagent'
+    const sharedCtx = { protocol: 'anthropic', origin: 'local', kind: 'subagent', session: 'parent-sess', cwd: '/repo', options: opts };
+
+    const outA1 = await onRequest({ messages: [{ role: 'user', content: 'review auth.py' }] }, { ...sharedCtx, state: {} });
+    const outB1 = await onRequest({ messages: [{ role: 'user', content: 'write unit tests for cache.py' }] }, { ...sharedCtx, state: {} });
+    assert.ok(outA1.messages[0].content.includes('builtin/code-review'));
+    assert.ok(outB1.messages[0].content.includes('builtin/test-generation'));
+
+    // Both sub-agents continue with tool_result -> each replays its own exact block without cross-talk
+    const outA2 = await onRequest(
+      {
+        messages: [
+          { role: 'user', content: 'review auth.py' },
+          { role: 'assistant', content: [{ type: 'tool_use', id: 'a1', name: 'Read', input: {} }] },
+          { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'a1', content: 'ok' }] },
+        ],
+      },
+      { ...sharedCtx, state: {} },
+    );
+    const outB2 = await onRequest(
+      {
+        messages: [
+          { role: 'user', content: 'write unit tests for cache.py' },
+          { role: 'assistant', content: [{ type: 'tool_use', id: 'b1', name: 'Read', input: {} }] },
+          { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'b1', content: 'ok' }] },
+        ],
+      },
+      { ...sharedCtx, state: {} },
+    );
+    assert.equal(outA2.messages[0].content, outA1.messages[0].content);
+    assert.equal(outB2.messages[0].content, outB1.messages[0].content);
+
+    // Casual unmatched user follow-up on Turn 3 still preserves M0 replay while leaving Turn 3 untouched
+    const outFollowUp = await onRequest(
+      {
+        messages: [
+          { role: 'user', content: 'review auth.py' },
+          { role: 'assistant', content: 'Found 2 issues.' },
+          { role: 'user', content: 'looks good, thanks' },
+        ],
+      },
+      { ...sharedCtx, state: {} },
+    );
+    assert.equal(outFollowUp.messages[0].content, outA1.messages[0].content);
+    assert.equal(outFollowUp.messages[2].content, 'looks good, thanks');
+
+    // Edited / compacted historical messages[0] has different hash -> replay skips safely (returns undefined)
+    const edited = await onRequest(
+      {
+        messages: [
+          { role: 'user', content: '[compacted summary of auth review]' },
+          { role: 'assistant', content: [{ type: 'tool_use', id: 'a2', name: 'Read', input: {} }] },
+          { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'a2', content: 'ok' }] },
+        ],
+      },
+      { ...sharedCtx, state: {} },
+    );
+    assert.equal(edited, undefined);
+
+    // stickyReplay: false disables replay completely
+    const optOut = await onRequest(
+      {
+        messages: [
+          { role: 'user', content: 'review auth.py' },
+          { role: 'assistant', content: [{ type: 'tool_use', id: 'a3', name: 'Read', input: {} }] },
+          { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'a3', content: 'ok' }] },
+        ],
+      },
+      { ...sharedCtx, options: { daemonUrl: daemon.url, stickyReplay: false }, state: {} },
+    );
+    assert.equal(optOut, undefined);
+  } finally {
+    await daemon.close();
+  }
+});
+
 test('MCP recommended_skills (live + offline fallback) and install_skill tools work safely', async () => {
   const seen = [];
   const daemon = await startMockDaemon(async (req, body) => {

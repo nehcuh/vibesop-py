@@ -55,16 +55,15 @@ function isUserTurn(item, protocol) {
 }
 
 /**
- * Inspect ONLY the terminal message of the request to verify it is a
- * text-bearing user turn eligible for Prompt-Cache-Safe suffix injection.
- *
- * Never walks backwards past tool_result / functionResponse / assistant turns,
- * guaranteeing that earlier historical turns are never mutated.
+ * Inspect a specific user turn at `index` in the request conversation.
+ * Returns null if `index` is out of bounds, is not a text-bearing user turn,
+ * or has empty text after stripping own blocks.
  */
-export function findLatestUserTurn(body, protocol) {
-  if (!isRecord(body)) return null;
+export function inspectUserTurnAt(body, protocol, index) {
+  if (!isRecord(body) || !Number.isInteger(index) || index < 0) return null;
 
   if (protocol === 'responses' && typeof body.input === 'string') {
+    if (index !== 0) return null;
     const rawText = body.input;
     const cleanText = stripOwnBlocks(rawText);
     if (!cleanText) return null;
@@ -79,18 +78,17 @@ export function findLatestUserTurn(body, protocol) {
   const listKey =
     protocol === 'gemini' ? 'contents' : protocol === 'responses' ? 'input' : 'messages';
   const list = body[listKey];
-  if (!Array.isArray(list) || list.length === 0) return null;
+  if (!Array.isArray(list) || index >= list.length) return null;
 
-  const lastIndex = list.length - 1;
-  const terminal = list[lastIndex];
-  if (!isUserTurn(terminal, protocol)) return null;
+  const item = list[index];
+  if (!isUserTurn(item, protocol)) return null;
 
-  const rawText = extractMessageText(terminal, protocol);
+  const rawText = extractMessageText(item, protocol);
   const cleanText = stripOwnBlocks(rawText);
   if (!cleanText) return null;
 
   return {
-    index: lastIndex,
+    index,
     rawText,
     cleanText,
     hasOwnBlock: rawText.includes(MARKER_OPEN) && rawText.includes(MARKER_CLOSE),
@@ -98,16 +96,35 @@ export function findLatestUserTurn(body, protocol) {
 }
 
 /**
- * Append injectionBlock ONLY to the terminal text-bearing user turn, returning
- * a new body object without mutating system prompts, tools, or earlier turns.
+ * Inspect ONLY the terminal message of the request to verify it is a
+ * text-bearing user turn eligible for Prompt-Cache-Safe suffix injection.
+ *
+ * Never walks backwards past tool_result / functionResponse / assistant turns,
+ * guaranteeing that unrouted earlier historical turns are never mutated.
  */
-export function appendToLatestUserTurn(body, protocol, injectionBlock) {
+export function findLatestUserTurn(body, protocol) {
+  if (!isRecord(body)) return null;
+  if (protocol === 'responses' && typeof body.input === 'string') {
+    return inspectUserTurnAt(body, protocol, 0);
+  }
+  const listKey =
+    protocol === 'gemini' ? 'contents' : protocol === 'responses' ? 'input' : 'messages';
+  const list = body[listKey];
+  if (!Array.isArray(list) || list.length === 0) return null;
+  return inspectUserTurnAt(body, protocol, list.length - 1);
+}
+
+/**
+ * Append injectionBlock to a specific verified user turn at `index`, returning
+ * a new body object without mutating system prompts, tools, or other turns.
+ */
+export function appendToUserTurnAt(body, protocol, index, injectionBlock) {
   if (!isRecord(body) || typeof injectionBlock !== 'string' || !injectionBlock.trim()) {
     return null;
   }
 
-  const latest = findLatestUserTurn(body, protocol);
-  if (!latest || latest.hasOwnBlock) return null;
+  const turn = inspectUserTurnAt(body, protocol, index);
+  if (!turn || turn.hasOwnBlock) return null;
 
   const suffix = `\n\n${injectionBlock}`;
 
@@ -120,7 +137,7 @@ export function appendToLatestUserTurn(body, protocol, injectionBlock) {
   const list = body[listKey];
   if (!Array.isArray(list)) return null;
 
-  const target = list[latest.index];
+  const target = list[turn.index];
   const contentKey = protocol === 'gemini' ? 'parts' : 'content';
   const existing = target[contentKey];
 
@@ -138,8 +155,18 @@ export function appendToLatestUserTurn(body, protocol, injectionBlock) {
   }
 
   const nextList = list.slice();
-  nextList[latest.index] = { ...target, [contentKey]: nextContent };
+  nextList[turn.index] = { ...target, [contentKey]: nextContent };
   return { ...body, [listKey]: nextList };
+}
+
+/**
+ * Append injectionBlock ONLY to the terminal text-bearing user turn, returning
+ * a new body object without mutating system prompts, tools, or earlier turns.
+ */
+export function appendToLatestUserTurn(body, protocol, injectionBlock) {
+  const latest = findLatestUserTurn(body, protocol);
+  if (!latest || latest.hasOwnBlock) return null;
+  return appendToUserTurnAt(body, protocol, latest.index, injectionBlock);
 }
 
 function truncateUtf8(text, maxBytes) {

@@ -59,6 +59,7 @@ vibe serve --allow-ai-triage
 | `maxBytes` | `3200` | 注入 `<vibesop-skill-routing>` 块的 UTF-8 字节上限（服务端限幅 `[256, 12000]`） |
 | `allowAiTriage` | `false` | 请求伴生服务启用 AI Triage（受服务端 `--allow-ai-triage` 上限约束） |
 | `localFallback` | `true` | 伴生服务不可达时自动降级到纯 JS `local-engine.mjs` |
+| `stickyReplay` | `true` | 会话内粘性确定性重放：在 Turn 2..N（含 `tool_result` 续传与 Turn 1 重试）按 `(protocol, cwd, index, sha256(cleanText))` 精确校验并重放完全字节一致的 `<vibesop-skill-routing>` 块，保持上游 KV Prompt Cache 100% 命中且避免 Sub-Agent 多轮“失忆” |
 | `skillDirs` | `[]` | 自定义额外本地外部技能目录列表（最多 16 个，支持 `~/`，仍强制 `realpathSync` 隔离、禁止抢占 `builtin/` 及离线安全审计） |
 | `observeAdoption` | `true` | 在 `onResponse` 阶段本地检测技能采纳情况并上报匿名化指标 |
 | `trustRemote` | `false` | 默认仅服务 `local` / `magpie-key` 来源，不向远端请求泄露本地工作区技能 |

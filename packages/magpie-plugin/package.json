@@ -60,6 +60,7 @@
       "observeAdoption": true,
       "trustRemote": false,
       "localFallback": true,
+      "stickyReplay": true,
       "skillDirs": []
     }
   },
