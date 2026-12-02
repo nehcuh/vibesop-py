@@ -1,6 +1,6 @@
 # VibeSOP Magpie 插件集成指南
 
-> **Version**: 8.9.0
+> **Version**: 8.10.0
 > **Architecture**: [ADR-008: VibeSOP × Magpie 网关插件双引擎架构](../adr/008-magpie-gateway-plugin-architecture.md)
 > **Plugin Package**: [`packages/magpie-plugin/`](../../packages/magpie-plugin/README.md)
 

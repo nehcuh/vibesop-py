@@ -1,6 +1,6 @@
 # VibeSOP 架构熵治理：摸底报告、定位重思考与任务池
 
-> **Version**: 8.9.0
+> **Version**: 8.10.0
 > **Branch**: `refactor/arch-entropy-governance`
 > **Date**: 2026-11-30
 > **Status**: Active Governance Ledger

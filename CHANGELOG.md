@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [8.10.0] — 2026-12-02
+
+Minor over 8.9.0: full **VibeSOP × Magpie Gateway Plugin** dual-engine integration (ADR-008) — Magpie local LLM provider, `vibe serve` companion HTTP gateway, official-spec `@vibesop/vibesop` Magpie plugin package with Prompt-Cache-Safe 4-protocol hooks, pure-JS zero-Python fast-path routing engine, curated recommended skills catalog, audited external skill pack installation, and 5 MCP tools.
+
+### Added
+
+- **Magpie Local Gateway LLM Provider (`vibesop.llm.magpie`)**:
+  - Registered `"magpie"` in `vibesop.llm.factory` with zero-key local discovery (default port `3425`, `~/.config/magpie/settings.json`, or `VIBE_MAGPIE_URL`) and strict loopback-only SSRF protection (opt-in remote via `VIBE_MAGPIE_ALLOW_REMOTE=1`).
+- **Local Companion HTTP Gateway (`vibe serve` / `vibesop.gateway.server`)**:
+  - Loopback-by-default FastAPI server (`127.0.0.1:3489`) exposing 8 endpoints: `GET /health`, `POST /v1/route`, `POST /v1/observe`, `POST /v1/audit-skill`, `POST /v1/verify-delivery`, `GET /v1/skills/recommended`, `POST /v1/skills/install`, and `GET /v1/stats`.
+  - Security guardrails: Host-header DNS-rebinding middleware (403 on foreign/empty `Host`), optional UTF-8 `hmac.compare_digest` Bearer auth (`--token` / `VIBE_SERVE_TOKEN`), `--allowed-root` containment (enforced even when `cwd` is omitted and forbidding `scope="global"` installs), server `allow_ai_triage` ceiling, single-read TOCTOU-free `SkillSecurityAuditor.audit_skill_file_with_content()`, and strict audited `PackInstaller(strict_mode=True, sandbox_builds=True, allow_unsafe_build=False)` with trusted-pack default (`--allow-untrusted-install` opt-in for arbitrary GitHub HTTPS URLs), router cache invalidation (all pooled projects on global install), and `pack_hash` provenance.
+- **Official-Spec Magpie Plugin Package (`packages/magpie-plugin/`, `@vibesop/vibesop`)**:
+  - **Prompt-Cache-Safe Gateway Hooks (`vibesop.hooks.mjs` + `protocol.mjs`)**: supports `anthropic`, `chat`, `responses` (string & array), and `gemini` protocols; appends `<vibesop-skill-routing>` strictly to terminal text-bearing user turns (never mutating `system`, `tools`, `model`, `stream`, historical turns, or `tool_result`/`functionResponse`/`function_call_output` continuations); local/magpie-key trust gate; loopback + `redirect: 'error'`; zero-raw-text adoption telemetry.
+  - **Pure-JS Zero-Python Local Fast-Path Engine (`local-engine.mjs`)**: zero external npm dependencies (`<10ms`), bounded discovery (`MAX_DEPTH=3`, `MAX_SKILLS=250`, `128KiB`), `realpathSync` + `O_NOFOLLOW` symlink containment, reserved `builtin/` namespace anti-squatting guard, offline CRITICAL/HIGH static safety audit (`isSafeSkillContent`), `intent_constraints.py`-aligned negation/reference/Unicode-report pre-barrier slicing, explicit ambiguity fail-closed halt, catalog-synchronized L1 cache, and custom `skillDirs` plugin option (`~/` and project-`cwd`-relative resolution). Verified against `tests/benchmark/routing_eval.yaml` at production threshold `0.72` (0% negative & near-miss over-injection, ≥89% positive recall, 0 misroutes).
+  - **5 MCP Plugin Tools (`tools.mjs`)**: `vibesop_route_skill`, `vibesop_audit_skill`, `vibesop_verify_delivery`, `vibesop_recommended_skills` (with offline fallback), and `vibesop_install_skill`.
+  - **Native Magpie Sidebar Page (`page/index.html`, `page/page.js`, `page/featured-catalog.mjs`)**: consumes `window.magpie.service` iframe bridge (`magpie.page.service`), displays live routing/cache/adoption metrics, built-in 14 curated recommended skills browser (1:1 parity with Python `FeaturedRegistry`), and one-click audited external skill pack installation using XSS-safe DOM APIs (`textContent` only, fail-closed policy handling).
+- **Documentation & Architecture Guardrails**:
+  - Added [ADR-008](docs/adr/008-magpie-gateway-plugin-architecture.md), [Magpie Plugin Integration Guide](docs/integrations/magpie-plugin.md), canonical table entries for `vibesop.llm.magpie` and `vibesop.gateway.server`, and `TestMagpieGatewayAndPluginInvariants` (including cross-language `featured-catalog.mjs` ↔ `FeaturedRegistry` 1:1 parity guard).
+
+---
+
 ## [8.9.0] — 2026-12-01
 
 Minor over 8.8.0: comprehensive architecture entropy governance, cross-process

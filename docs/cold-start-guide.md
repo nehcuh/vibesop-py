@@ -1,6 +1,6 @@
 # Cold Start Strategy
 
-> **Version**: 8.9.0
+> **Version**: 8.10.0
 > **Last Updated**: 2026-06-05
 
 ## Overview

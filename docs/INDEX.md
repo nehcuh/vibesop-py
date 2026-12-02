@@ -192,8 +192,8 @@ These files remain in the project root for discoverability and tool integration:
 
 | Item | Value |
 |--------|-------|
-| **Source / public package version** | 8.9.0（2026-12-01） |
-| **Public PyPI / GitHub Release** | 8.9.0（tag `v8.9.0` 的 Release workflow，2026-12-01） |
+| **Source / public package version** | 8.10.0（2026-12-02） |
+| **Public PyPI / GitHub Release** | 8.10.0（tag `v8.10.0` 的 Release workflow，2026-12-02） |
 | **CI coverage floor** | `--cov-fail-under=73` (policy, not a freshly counted suite in this index) |
 | **Skills Supported** | 22 builtin + 43 community via packs (mattpocock + superpowers; omx/gstack optional) |
 | **Platforms** | Claude Code, Kimi CLI, Pi Agent, OpenCode, Grok Build, Cursor |
