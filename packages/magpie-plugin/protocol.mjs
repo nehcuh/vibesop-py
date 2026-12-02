@@ -29,6 +29,12 @@ export function stripOwnBlocks(text) {
   return text.replace(OWN_BLOCK_RE, '').trim();
 }
 
+export function hasOwnRoutingBlock(text) {
+  if (typeof text !== 'string') return false;
+  const openIdx = text.indexOf(MARKER_OPEN);
+  return openIdx !== -1 && text.indexOf(MARKER_CLOSE, openIdx + MARKER_OPEN.length) !== -1;
+}
+
 function isRecord(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -71,7 +77,7 @@ export function inspectUserTurnAt(body, protocol, index) {
       index: 0,
       rawText,
       cleanText,
-      hasOwnBlock: rawText.includes(MARKER_OPEN) && rawText.includes(MARKER_CLOSE),
+      hasOwnBlock: hasOwnRoutingBlock(rawText),
     };
   }
 
@@ -91,8 +97,29 @@ export function inspectUserTurnAt(body, protocol, index) {
     index,
     rawText,
     cleanText,
-    hasOwnBlock: rawText.includes(MARKER_OPEN) && rawText.includes(MARKER_CLOSE),
+    hasOwnBlock: hasOwnRoutingBlock(rawText),
   };
+}
+
+/**
+ * Inspect the first text-bearing user turn in the conversation to derive a
+ * stable conversation-root fingerprint (isolating parallel sub-agents sharing
+ * one parent session and guarding against partial compaction).
+ */
+export function findFirstUserTurn(body, protocol) {
+  if (!isRecord(body)) return null;
+  if (protocol === 'responses' && typeof body.input === 'string') {
+    return inspectUserTurnAt(body, protocol, 0);
+  }
+  const listKey =
+    protocol === 'gemini' ? 'contents' : protocol === 'responses' ? 'input' : 'messages';
+  const list = body[listKey];
+  if (!Array.isArray(list) || list.length === 0) return null;
+  for (let i = 0; i < list.length; i += 1) {
+    const turn = inspectUserTurnAt(body, protocol, i);
+    if (turn) return turn;
+  }
+  return null;
 }
 
 /**
@@ -117,6 +144,10 @@ export function findLatestUserTurn(body, protocol) {
 /**
  * Append injectionBlock to a specific verified user turn at `index`, returning
  * a new body object without mutating system prompts, tools, or other turns.
+ *
+ * Anthropic cache_control preservation: if the last content block carries
+ * `cache_control`, moves `cache_control` onto the appended text block so Turn 1's
+ * KV cache breakpoint covers `M0 + skill` while keeping breakpoint count unchanged.
  */
 export function appendToUserTurnAt(body, protocol, index, injectionBlock) {
   if (!isRecord(body) || typeof injectionBlock !== 'string' || !injectionBlock.trim()) {
@@ -145,11 +176,40 @@ export function appendToUserTurnAt(body, protocol, index, injectionBlock) {
   if (typeof existing === 'string') {
     nextContent = `${existing}${suffix}`;
   } else if (Array.isArray(existing)) {
-    const block =
-      protocol === 'gemini'
-        ? { text: suffix }
-        : { type: protocol === 'responses' ? 'input_text' : 'text', text: suffix };
-    nextContent = [...existing, block];
+    if (
+      protocol === 'anthropic' &&
+      existing.length > 0 &&
+      isRecord(existing[existing.length - 1]) &&
+      existing[existing.length - 1].cache_control
+    ) {
+      const prevLast = existing[existing.length - 1];
+      const { cache_control: movedCacheControl, ...prevWithoutCache } = prevLast;
+      nextContent = [
+        ...existing.slice(0, -1),
+        prevWithoutCache,
+        { type: 'text', text: suffix, cache_control: movedCacheControl },
+      ];
+    } else if (
+      protocol === 'responses' &&
+      existing.length > 0 &&
+      isRecord(existing[existing.length - 1]) &&
+      existing[existing.length - 1].type === 'input_text' &&
+      typeof existing[existing.length - 1].text === 'string' &&
+      Object.keys(existing[existing.length - 1]).length === 2
+    ) {
+      // Keep string -> input_text[] transitions structurally consistent (single merged text part)
+      const prevLast = existing[existing.length - 1];
+      nextContent = [
+        ...existing.slice(0, -1),
+        { ...prevLast, text: `${prevLast.text}${suffix}` },
+      ];
+    } else {
+      const block =
+        protocol === 'gemini'
+          ? { text: suffix }
+          : { type: protocol === 'responses' ? 'input_text' : 'text', text: suffix };
+      nextContent = [...existing, block];
+    }
   } else {
     return null;
   }

@@ -20,6 +20,7 @@ import { resetLocalEngineCaches, routeLocally } from './local-engine.mjs';
 import {
   appendToUserTurnAt,
   detectSkillAdoption,
+  findFirstUserTurn,
   findLatestUserTurn,
   formatSkillInjectionBlock,
   inspectUserTurnAt,
@@ -137,13 +138,26 @@ function getActiveSessionAnchors(sessionKey) {
   return map;
 }
 
+function buildAnchorKey(anchor) {
+  return [
+    anchor.protocol,
+    anchor.agent,
+    anchor.cwd,
+    anchor.previousResponseId,
+    anchor.rootHash,
+    anchor.index,
+    anchor.textHash,
+    anchor.queryHash,
+  ].join('|');
+}
+
 function retainSessionAnchor(sessionKey, anchor) {
   let map = getActiveSessionAnchors(sessionKey);
   if (!map) {
     map = new Map();
     sessionAnchors.set(sessionKey, map);
   }
-  const anchorKey = `${anchor.protocol}|${anchor.cwd}|${anchor.index}|${anchor.textHash}`;
+  const anchorKey = buildAnchorKey(anchor);
   map.delete(anchorKey);
   map.set(anchorKey, anchor);
   while (map.size > MAX_ANCHORS_PER_SESSION) {
@@ -154,6 +168,15 @@ function retainSessionAnchor(sessionKey, anchor) {
     const oldestSession = sessionAnchors.keys().next().value;
     sessionAnchors.delete(oldestSession);
   }
+}
+
+function getConversationTerminalIndex(body, protocol) {
+  if (!body || typeof body !== 'object') return -1;
+  if (protocol === 'responses' && typeof body.input === 'string') return 0;
+  const listKey =
+    protocol === 'gemini' ? 'contents' : protocol === 'responses' ? 'input' : 'messages';
+  const list = body[listKey];
+  return Array.isArray(list) ? list.length - 1 : -1;
 }
 
 function buildAuthHeaders(opts) {
@@ -241,7 +264,19 @@ export async function onRequest(body, ctx) {
 
   const protocol = String(ctx?.protocol || 'chat').toLowerCase();
   const normalizedCwd = typeof ctx?.cwd === 'string' && ctx.cwd.trim() ? ctx.cwd.trim() : '';
-  const sessionKey = ctx?.session ? `${ctx.session}:${ctx.kind || 'main'}` : '';
+  const normalizedAgent = typeof ctx?.agent === 'string' ? ctx.agent.trim() : '';
+  const rawSession = typeof ctx?.session === 'string' ? ctx.session.trim() : '';
+  const sessionKey = rawSession ? `${rawSession}:${ctx.kind || 'main'}` : '';
+  const previousResponseId =
+    protocol === 'responses' && typeof body?.previous_response_id === 'string'
+      ? body.previous_response_id.trim()
+      : '';
+  const firstUserTurn = findFirstUserTurn(body, protocol);
+  const rootHash = firstUserTurn ? hashTurnText(firstUserTurn.cleanText) : '';
+  const terminalIndex = getConversationTerminalIndex(body, protocol);
+  const explicitCtxQuery =
+    typeof ctx?.query === 'string' && ctx.query.trim() ? ctx.query.trim() : '';
+  const explicitCtxQueryHash = explicitCtxQuery ? hashTurnText(explicitCtxQuery) : '';
 
   let workingBody = body;
   let replayedCount = 0;
@@ -251,12 +286,33 @@ export async function onRequest(body, ctx) {
   // Step A: Sticky Deterministic Replay — re-attach byte-identical skill blocks onto
   // previously routed turns of this session so upstream Prompt Cache prefixes stay 100%
   // consistent across Turn 1 -> Turn 2 (tool_result) -> Turn N and Turn 1 retries.
-  if (opts.stickyReplay && sessionKey) {
+  if (opts.stickyReplay && sessionKey && rootHash) {
     const anchors = getActiveSessionAnchors(sessionKey);
     if (anchors) {
       const now = Date.now();
-      for (const anchor of anchors.values()) {
-        if (anchor.protocol !== protocol || anchor.cwd !== normalizedCwd) continue;
+      const snapshot = [...anchors.entries()];
+      for (const [anchorKey, anchor] of snapshot) {
+        if (
+          anchor.protocol !== protocol ||
+          anchor.agent !== normalizedAgent ||
+          anchor.cwd !== normalizedCwd ||
+          anchor.previousResponseId !== previousResponseId ||
+          anchor.rootHash !== rootHash
+        ) {
+          continue;
+        }
+        if (Buffer.byteLength(anchor.injectionBlock, 'utf8') > opts.maxBytes) {
+          continue;
+        }
+        // If replaying onto the terminal turn and caller supplied an explicit ctx.query,
+        // require queryHash parity so distinct ctx.query overrides never collide.
+        if (
+          anchor.index === terminalIndex &&
+          explicitCtxQueryHash &&
+          anchor.queryHash !== explicitCtxQueryHash
+        ) {
+          continue;
+        }
         const existingTurn = inspectUserTurnAt(workingBody, protocol, anchor.index);
         if (!existingTurn || existingTurn.hasOwnBlock) continue;
         if (hashTurnText(existingTurn.cleanText) !== anchor.textHash) continue;
@@ -269,9 +325,14 @@ export async function onRequest(body, ctx) {
         if (replayed) {
           workingBody = replayed;
           anchor.ts = now;
+          // Refresh anchor LRU order so active Turn-0 prefix anchors are not evicted first
+          anchors.delete(anchorKey);
+          anchors.set(anchorKey, anchor);
           replayedCount += 1;
           replayedBytes += Buffer.byteLength(anchor.injectionBlock, 'utf8');
-          lastReplayedAnchor = anchor;
+          if (!lastReplayedAnchor || anchor.index >= lastReplayedAnchor.index) {
+            lastReplayedAnchor = anchor;
+          }
         }
       }
     }
@@ -282,10 +343,7 @@ export async function onRequest(body, ctx) {
   let freshlyMutated = false;
 
   if (latest && !latest.hasOwnBlock) {
-    const rawQuery =
-      typeof ctx?.query === 'string' && ctx.query.trim()
-        ? ctx.query.trim()
-        : latest.cleanText;
+    const rawQuery = explicitCtxQuery || latest.cleanText;
     const query = rawQuery.slice(0, MAX_QUERY_CHARS).trim();
 
     if (query) {
@@ -297,9 +355,9 @@ export async function onRequest(body, ctx) {
         {
           query,
           cwd: normalizedCwd || null,
-          agent: String(ctx?.agent || ''),
+          agent: normalizedAgent,
           kind: isSubagent ? 'subagent' : '',
-          session: String(ctx?.session || ''),
+          session: rawSession,
           allow_ai_triage: opts.allowAiTriage,
           min_confidence: minConfidence,
           max_bytes: opts.maxBytes,
@@ -333,12 +391,16 @@ export async function onRequest(body, ctx) {
             workingBody = mutated;
             freshlyMutated = true;
 
-            if (opts.stickyReplay && sessionKey) {
+            if (opts.stickyReplay && sessionKey && rootHash) {
               retainSessionAnchor(sessionKey, {
                 protocol,
+                agent: normalizedAgent,
                 cwd: normalizedCwd,
+                previousResponseId,
+                rootHash,
                 index: latest.index,
                 textHash: hashTurnText(latest.cleanText),
+                queryHash: hashTurnText(rawQuery),
                 skillId: routeResult.skill_id,
                 skillFile: routeResult.skill_file || '',
                 injectionBlock,

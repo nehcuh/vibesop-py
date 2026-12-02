@@ -893,6 +893,174 @@ test('sticky replay isolates parallel sub-agents sharing one session, skips edit
   }
 });
 
+test('sticky replay hardening: Anthropic cache_control relocation, responses previous_response_id & input_text[], LRU refresh, index>0 isolation, ctx.query override, ordered markers, maxBytes ceiling', async () => {
+  resetState();
+  let calls = 0;
+  const daemon = await startMockDaemon(async (_req, body) => {
+    calls += 1;
+    return {
+      json: {
+        matched: true,
+        skill_id: `skill/${body.query.slice(0, 24).replace(/\s+/g, '-')}`,
+        confidence: 0.9,
+        layer: 'keyword',
+        excerpt: 'A'.repeat(400),
+      },
+    };
+  });
+
+  try {
+    const opts = { daemonUrl: daemon.url, stickyReplay: true, maxBytes: 1200 };
+
+    // P0-1: Anthropic cache_control moves to appended block so M0+skill is cached on Turn 1 & Turn 2
+    const anthCacheBody = {
+      model: 'claude-sonnet-4-5',
+      messages: [
+        {
+          role: 'user',
+          content: [{ type: 'text', text: 'debug lock', cache_control: { type: 'ephemeral' } }],
+        },
+      ],
+    };
+    const anthCacheCtx = { protocol: 'anthropic', origin: 'local', kind: 'subagent', session: 'cc-sess', cwd: '/repo', options: opts };
+    const ccOut1 = await onRequest(anthCacheBody, { ...anthCacheCtx, state: {} });
+    assert.equal(ccOut1.messages[0].content.length, 2);
+    assert.equal(ccOut1.messages[0].content[0].cache_control, undefined, 'cache_control moved off prev block');
+    assert.deepEqual(ccOut1.messages[0].content[1].cache_control, { type: 'ephemeral' }, 'cache_control placed on appended skill block');
+    const ccOut2 = await onRequest(
+      {
+        model: 'claude-sonnet-4-5',
+        messages: [
+          ...anthCacheBody.messages,
+          { role: 'assistant', content: [{ type: 'tool_use', id: 't1', name: 'Read', input: {} }] },
+          { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }] },
+        ],
+      },
+      { ...anthCacheCtx, state: {} },
+    );
+    assert.deepEqual(ccOut2.messages[0], ccOut1.messages[0]);
+
+    // P0-2: Responses previous_response_id isolates stateful delta turns at index 0
+    const prevCalls = calls;
+    const statefulCtx = { protocol: 'responses', origin: 'local', session: 'resp-stateful', cwd: '/repo', options: opts };
+    const st1 = await onRequest({ model: 'o4-mini', input: 'fix the failing test' }, { ...statefulCtx, state: {} });
+    assert.ok(st1);
+    assert.equal(calls, prevCalls + 1);
+    // Stateful continuation with previous_response_id & same text must NOT collide with Turn 1 anchor
+    const st2 = await onRequest(
+      { model: 'o4-mini', previous_response_id: 'resp_001', input: 'fix the failing test' },
+      { ...statefulCtx, state: {} },
+    );
+    assert.ok(st2);
+    assert.equal(calls, prevCalls + 2, 'stateful delta turn with previous_response_id must route freshly');
+
+    // P1-6: Responses string -> input_text[] transition merges into single input_text part
+    const stArrCtx = { protocol: 'responses', origin: 'local', session: 'resp-arr', cwd: '/repo', options: opts };
+    const stArr1 = await onRequest({ model: 'o4-mini', input: 'audit parser' }, { ...stArrCtx, state: {} });
+    const stArr2 = await onRequest(
+      {
+        model: 'o4-mini',
+        input: [
+          { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'audit parser' }] },
+          { type: 'function_call_output', call_id: 'f1', output: 'ok' },
+        ],
+      },
+      { ...stArrCtx, state: {} },
+    );
+    assert.equal(stArr2.input[0].content.length, 1, 'single merged input_text block');
+    assert.equal(stArr2.input[0].content[0].text, stArr1.input);
+
+    // P1-4: Parallel sub-agents sharing session do NOT cross-replay at index > 0 (rootHash isolation)
+    const parCtx = { protocol: 'anthropic', origin: 'local', kind: 'subagent', session: 'par-root', cwd: '/repo', options: opts };
+    await onRequest(
+      {
+        messages: [
+          { role: 'user', content: 'subagent A root task' },
+          { role: 'assistant', content: 'done step 1' },
+          { role: 'user', content: 'run tests now' },
+        ],
+      },
+      { ...parCtx, state: {} },
+    );
+    // Sub-agent B has different root task at index 0, same follow-up text at index 2 -> must NOT replay A's index 2 anchor
+    const parB = await onRequest(
+      {
+        messages: [
+          { role: 'user', content: 'subagent B different root' },
+          { role: 'assistant', content: 'done step 1' },
+          { role: 'user', content: 'run tests now' },
+          { role: 'assistant', content: [{ type: 'tool_use', id: 'x', name: 'Bash', input: {} }] },
+          { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'x', content: 'ok' }] },
+        ],
+      },
+      { ...parCtx, state: {} },
+    );
+    assert.equal(parB, undefined, 'Sub-agent B must never inherit Sub-agent A index:2 anchor');
+
+    // P1-5: Distinct ctx.query overrides on identical messages[0] do NOT collide
+    const qCtx = { protocol: 'chat', origin: 'local', session: 'q-override', cwd: '/repo', options: opts };
+    const q1 = await onRequest({ messages: [{ role: 'user', content: 'proceed' }] }, { ...qCtx, query: 'route alpha task', state: {} });
+    const q2 = await onRequest({ messages: [{ role: 'user', content: 'proceed' }] }, { ...qCtx, query: 'route beta task', state: {} });
+    assert.ok(q1.messages[0].content.includes('skill/route-alpha-task'));
+    assert.ok(q2.messages[0].content.includes('skill/route-beta-task'));
+
+    // P1-3: Active Turn-0 anchor LRU refresh survives >16 subsequent anchors in same session
+    const lruCtx = { protocol: 'chat', origin: 'local', kind: 'subagent', session: 'lru-sess', cwd: '/repo', options: opts };
+    const lruHot1 = await onRequest({ messages: [{ role: 'user', content: 'hot root task' }] }, { ...lruCtx, state: {} });
+    for (let i = 0; i < 18; i += 1) {
+      // Touch hot root task periodically via tool_result so LRU refreshes it
+      if (i % 5 === 0) {
+        const hit = await onRequest(
+          {
+            messages: [
+              { role: 'user', content: 'hot root task' },
+              { role: 'assistant', tool_calls: [{ id: `c${i}`, type: 'function', function: { name: 'Read', arguments: '{}' } }] },
+              { role: 'tool', tool_call_id: `c${i}`, content: 'ok' },
+            ],
+          },
+          { ...lruCtx, state: {} },
+        );
+        assert.ok(hit);
+      }
+      await onRequest({ messages: [{ role: 'user', content: `ephemeral subagent task ${i}` }] }, { ...lruCtx, state: {} });
+    }
+    const lruHotAfter = await onRequest(
+      {
+        messages: [
+          { role: 'user', content: 'hot root task' },
+          { role: 'assistant', tool_calls: [{ id: 'cf', type: 'function', function: { name: 'Read', arguments: '{}' } }] },
+          { role: 'tool', tool_call_id: 'cf', content: 'ok' },
+        ],
+      },
+      { ...lruCtx, state: {} },
+    );
+    assert.ok(lruHotAfter, 'actively replayed Turn-0 anchor must survive >16 anchors via LRU refresh');
+    assert.equal(lruHotAfter.messages[0].content, lruHot1.messages[0].content);
+
+    // P2-7: Reversed closing/opening markers in user prose do NOT suppress routing
+    const revOut = await onRequest(
+      { messages: [{ role: 'user', content: 'discuss </vibesop-skill-routing> before <vibesop-skill-routing>' }] },
+      { protocol: 'chat', origin: 'local', session: 'rev-marker', cwd: '/repo', options: opts, state: {} },
+    );
+    assert.ok(revOut, 'reversed markers must not falsely set hasOwnBlock');
+
+    // P2-9: Reduced opts.maxBytes skips oversized stored anchor; whitespace session is ignored
+    const reducedMax = await onRequest(
+      {
+        messages: [
+          { role: 'user', content: 'hot root task' },
+          { role: 'assistant', tool_calls: [{ id: 'cm', type: 'function', function: { name: 'Read', arguments: '{}' } }] },
+          { role: 'tool', tool_call_id: 'cm', content: 'ok' },
+        ],
+      },
+      { ...lruCtx, options: { ...opts, maxBytes: 256 }, state: {} },
+    );
+    assert.equal(reducedMax, undefined, 'oversized anchor must not replay when maxBytes shrunk');
+  } finally {
+    await daemon.close();
+  }
+});
+
 test('MCP recommended_skills (live + offline fallback) and install_skill tools work safely', async () => {
   const seen = [];
   const daemon = await startMockDaemon(async (req, body) => {
